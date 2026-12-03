@@ -1,6 +1,6 @@
 import { auth, db } from '../config/firebase';
 import { GoogleAuthProvider, signInWithPopup, signOut, signInWithEmailAndPassword, createUserWithEmailAndPassword, setPersistence, browserLocalPersistence, browserSessionPersistence, sendPasswordResetEmail } from 'firebase/auth';
-import { doc, getDoc, setDoc, deleteDoc, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, updateDoc, writeBatch } from 'firebase/firestore';
 import { crearNotificacion } from './notificacionesService';
 
 const googleProvider = new GoogleAuthProvider();
@@ -40,6 +40,14 @@ export const loginWithGoogle = async () => {
       }
 
       const preData = preRegistroSnap.data();
+
+      // Rechazar pre-registros archivados (BUG-003)
+      if (preData.estado === 'inactivo') {
+        await user.delete();
+        await signOut(auth);
+        throw new Error('Esta cuenta ha sido desactivada por el administrador.');
+      }
+
       const rolAsignado = preData.rol || 'alumno';
 
       // Si está, creamos su perfil real con los datos pre-cargados
@@ -52,17 +60,18 @@ export const loginWithGoogle = async () => {
         fecha_registro: new Date().toISOString()
       };
 
-      // Solo los alumnos tienen plan, clases y turnos
+      // Solo los alumnos tienen plan, clases y turnos (BUG-002: soportar turnos_fijos y turnosFijos)
       if (rolAsignado === 'alumno') {
         userDocData.plan = preData.plan || 8;
         userDocData.clases_restantes = 0;
-        userDocData.turnos_fijos = preData.turnosFijos || [];
+        userDocData.turnos_fijos = preData.turnos_fijos || preData.turnosFijos || [];
       }
 
-      await setDoc(userRef, userDocData);
-
-      // Borrar el ticket de pre-registro
-      await deleteDoc(preRegistroRef);
+      // Migración atómica pre_registros -> usuarios (BUG-004)
+      const batch = writeBatch(db);
+      batch.set(userRef, userDocData);
+      batch.delete(preRegistroRef);
+      await batch.commit();
 
       // Enviar notificación al administrador si es un alumno nuevo
       if (rolAsignado === 'alumno') {
@@ -82,6 +91,7 @@ export const loginWithGoogle = async () => {
         email: emailId,
         role: rolAsignado
       };
+    } else {
       // Si ya existe en usuarios, verificamos que no esté inactivo
       const userData = userSnap.data();
       if (userData.estado === 'inactivo') {
@@ -91,7 +101,7 @@ export const loginWithGoogle = async () => {
 
       return {
         uid: user.uid,
-        nombre: user.displayName || userData.nombre,
+        nombre: userData.nombre || user.displayName,
         email: emailId,
         role: userData.rol || 'alumno'
       };
@@ -128,6 +138,13 @@ export const loginWithEmail = async (email, password, rememberMe) => {
 
       if (preRegistroSnap.exists()) {
         const preData = preRegistroSnap.data();
+
+        // Rechazar pre-registros archivados (BUG-003)
+        if (preData.estado === 'inactivo') {
+          await signOut(auth);
+          throw new Error('Esta cuenta ha sido desactivada por el administrador.');
+        }
+
         const rolAsignado = preData.rol || 'alumno';
 
         const userDocData = {
@@ -145,8 +162,11 @@ export const loginWithEmail = async (email, password, rememberMe) => {
           userDocData.turnos_fijos = preData.turnos_fijos || preData.turnosFijos || [];
         }
 
-        await setDoc(userRef, userDocData);
-        await deleteDoc(preRegistroRef);
+        // Migración atómica pre_registros -> usuarios (BUG-004)
+        const batch = writeBatch(db);
+        batch.set(userRef, userDocData);
+        batch.delete(preRegistroRef);
+        await batch.commit();
 
         if (rolAsignado === 'alumno') {
           await crearNotificacion(
@@ -201,14 +221,20 @@ export const registerWithEmail = async (email, password, nombre) => {
       throw error;
     }
 
-    const preData = preRegistroSnap.exists() ? preRegistroSnap.data() : { nombre: nombre };
+    const preData = preRegistroSnap.data();
+
+    // Rechazar pre-registros archivados antes de crear la cuenta en Auth (BUG-003)
+    if (preData.estado === 'inactivo') {
+      throw new Error('Esta cuenta ha sido desactivada por el administrador.');
+    }
+
     const rolAsignado = preData.rol || 'alumno';
 
     // 2. Si está invitado, le creamos la cuenta en Authentication
     const result = await createUserWithEmailAndPassword(auth, email, password);
     const user = result.user;
 
-    // 3. Escribir los datos en la colección "usuarios"
+    // 3. Escribir los datos en la colección "usuarios" de forma atómica (BUG-004)
     const userRef = doc(db, 'usuarios', user.uid);
     const userDocData = {
       nombre: preData.nombre || nombre,
@@ -225,8 +251,10 @@ export const registerWithEmail = async (email, password, nombre) => {
       userDocData.turnos_fijos = preData.turnos_fijos || preData.turnosFijos || [];
     }
 
-    await setDoc(userRef, userDocData);
-    await deleteDoc(preRegistroRef);
+    const batch = writeBatch(db);
+    batch.set(userRef, userDocData);
+    batch.delete(preRegistroRef);
+    await batch.commit();
 
     // Enviar notificación al administrador si es un alumno nuevo
     if (rolAsignado === 'alumno') {

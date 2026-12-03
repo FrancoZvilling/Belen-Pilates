@@ -1,14 +1,10 @@
 import { Calendar, Clock, RefreshCw, XCircle, CheckCircle, AlertCircle } from 'lucide-react';
 
 export default function TurnoCard({ turno, onCancelar }) {
-  const d = new Date();
-  const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
-  const now = new Date(utc + (3600000 * -3)); // Arg time
-
   let isCancelable = true;
   if (turno.fechaIsoString && turno.hora) {
     const classDate = new Date(`${turno.fechaIsoString}T${turno.hora}:00-03:00`);
-    const diffMs = classDate - now;
+    const diffMs = classDate.getTime() - Date.now();
     const diffHours = diffMs / (1000 * 60 * 60);
     if (diffHours < 2) {
       isCancelable = false;

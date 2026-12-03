@@ -3,6 +3,7 @@ import { useAdminStore } from '../../store/adminStore';
 import { useAuthStore } from '../../store/authStore';
 import { db } from '../../config/firebase';
 import { registrarPagoAlumno, actualizarPrecios } from '../../services/turnosService';
+import { calcularEstadoPago } from '../../utils/calendarUtils';
 import { DollarSign, AlertTriangle, XCircle, Search, Filter, CreditCard, CheckCircle, LogOut, Settings, Users, Edit3 } from 'lucide-react';
 import Modal from '../../components/common/Modal';
 
@@ -41,18 +42,7 @@ export default function PanelPagos() {
   // Stats y Mapeo Dinamico
   const alumnosProcesados = useMemo(() => {
     return usuarios.filter(u => u.rol === 'alumno').map(u => {
-      let estado = 'vencido';
-      let diasRestantes = 0;
-      
-      if (u.vencimiento_pago) {
-        // Asume formato "YYYY-MM-DD"
-        const venc = new Date(u.vencimiento_pago + 'T12:00:00Z');
-        const diffTime = venc.getTime() - todayDate.getTime();
-        diasRestantes = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-        if (diasRestantes > 5) estado = 'pagado';
-        else if (diasRestantes >= 0) estado = 'pendiente';
-      }
+      const { estado, diasRestantes } = calcularEstadoPago(u.vencimiento_pago);
 
       return {
         ...u,
@@ -60,7 +50,7 @@ export default function PanelPagos() {
         diasRestantes
       };
     });
-  }, [usuarios, todayDate]);
+  }, [usuarios]);
 
   const pendientesCount = alumnosProcesados.filter(a => a.estado_pago === 'pendiente').length;
   const vencidosCount = alumnosProcesados.filter(a => a.estado_pago === 'vencido').length;

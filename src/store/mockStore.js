@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { HORARIOS_POR_DIA } from '../utils/calendarUtils';
 
 // Mock Data
 const INITIAL_TURNOS = [];
@@ -12,13 +13,6 @@ const INITIAL_CAMILLAS = Array.from({ length: 8 }, (_, i) => ({
   alumno: null
 }));
 
-const HORARIOS_POR_DIA = {
-  'Lunes':     ['08:00','09:00','10:00','11:00','15:00','16:00','17:00','18:00','19:00','20:00'],
-  'Martes':    ['08:00','09:00','10:00','11:00','15:00','16:00','17:00','18:00','19:00','20:00','21:00'],
-  'Miércoles': ['08:00','09:00','10:00','11:00','15:00','16:00','17:00','18:00','19:00','20:00'],
-  'Jueves':    ['08:00','09:00','10:00','11:00','15:00','16:00','17:00','18:00','19:00','20:00','21:00'],
-  'Viernes':   ['08:00','09:00','10:00','11:00','15:00','18:00','19:00','20:00'],
-};
 const DIAS = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes'];
 
 const INITIAL_GRILLA = DIAS.map(dia => ({

@@ -66,9 +66,10 @@ exports.dailyPaymentReminders = onSchedule({
         wpTexto = `¡Hola, ${primerNombre}! Te avisamos que tu mes de clases vence HOY (${fechaVencArg}). 🌸\n\nRecordá que para poder continuar asistiendo y mantener tus turnos fijos asignados, es necesario regularizar la cuota correspondiente a tu plan de ${plan} clases ($${montoStr}).\n\nAlias para transferir: Belenpilates\nPor favor, envianos el comprobante ni bien realices la transferencia para actualizar tu ficha. ¡Muchas gracias!`;
       }
 
-      // 1. Notificación Push en la App
+      // 1. Notificación Push en la App con ID determinístico para idempotencia (BUG-033)
       if (titulo && mensaje) {
-        const notifRef = db.collection('notificaciones').doc();
+        const notifId = `notif_pago_${docSnap.id}_${hoyStr}_${reminderType}`;
+        const notifRef = db.collection('notificaciones').doc(notifId);
         batch.set(notifRef, {
           usuarioId: docSnap.id,
           tipo: diffDays === 0 ? 'vencido' : 'vencimiento_proximo',
@@ -107,7 +108,7 @@ exports.dailyPaymentReminders = onSchedule({
           const logRef = db.collection('whatsapp_logs').doc(logId);
           const logSnap = await logRef.get();
 
-          if (logSnap.exists) {
+          if (logSnap.exists && logSnap.data()?.exito === true) {
             console.log(`[Cron WP] Mensaje ya enviado hoy a ${item.nombre} (${logId})`);
             continue;
           }
@@ -146,9 +147,12 @@ exports.hourlyClassReminders = onSchedule({
   const d = new Date();
   
   const utc3Time = new Date(d.getTime() - (3 * 3600000));
+  // Redondear al bloque de 30 min más cercano para tolerar jitter de Cloud Scheduler (BUG-030)
+  const THIRTY_MIN_MS = 30 * 60 * 1000;
+  const roundedUtc3Ms = Math.round(utc3Time.getTime() / THIRTY_MIN_MS) * THIRTY_MIN_MS;
   
   const getTarget = (hoursAhead) => {
-    const t = new Date(utc3Time.getTime() + (hoursAhead * 3600000));
+    const t = new Date(roundedUtc3Ms + (hoursAhead * 3600000));
     const tDate = `${t.getUTCFullYear()}-${String(t.getUTCMonth()+1).padStart(2,'0')}-${String(t.getUTCDate()).padStart(2,'0')}`;
     const tHour = `${String(t.getUTCHours()).padStart(2,'0')}:${String(t.getUTCMinutes()).padStart(2,'0')}`;
     return { t, tDate, tHour };
@@ -177,17 +181,19 @@ exports.hourlyClassReminders = onSchedule({
 
     usersSnap.forEach((docSnap) => {
       const user = docSnap.data();
+      // Sin vencimiento_pago registrado no corresponde enviar recordatorios de clase (BUG-031)
+      if (!user.vencimiento_pago) return;
+
       const canceladas = user.clases_canceladas || [];
       const extra = user.clases_extra || [];
       const fijos = user.turnos_fijos || user.turnosFijos || [];
       const feriadosUser = user.feriados_disfrutados || [];
+      const historial = user.historial_asistencias || [];
+      const clasesRestantes = user.clases_restantes ?? 0;
 
-      let vencDate = null;
-      if (user.vencimiento_pago) {
-        vencDate = new Date(user.vencimiento_pago + 'T12:00:00Z');
-        vencDate = new Date(vencDate.getTime() - (3 * 3600000));
-        vencDate.setUTCHours(0,0,0,0);
-      }
+      let vencDate = new Date(user.vencimiento_pago + 'T12:00:00Z');
+      vencDate = new Date(vencDate.getTime() - (3 * 3600000));
+      vencDate.setUTCHours(0,0,0,0);
 
       const targets = [
         { type: '2h', date: tgt2.tDate, hour: tgt2.tHour, dayStr: t2DayStr, timeObj: tgt2.t },
@@ -198,11 +204,13 @@ exports.hourlyClassReminders = onSchedule({
       for (let t of targets) {
         const idClase = `${t.date}_${t.hour}`;
         
-        if (vencDate) {
-          const tDateOnly = new Date(t.timeObj.getTime());
-          tDateOnly.setUTCHours(0,0,0,0);
-          if (tDateOnly.getTime() > vencDate.getTime()) continue;
-        }
+        const tDateOnly = new Date(t.timeObj.getTime());
+        tDateOnly.setUTCHours(0,0,0,0);
+        if (tDateOnly.getTime() > vencDate.getTime()) continue;
+
+        // Omitir si ya avisó inasistencia, ya dio presente o figura ausente (BUG-031)
+        const yaRegistrado = historial.some(h => h.fecha === t.date && h.hora === t.hour);
+        if (yaRegistrado) continue;
 
         let tieneClase = false;
         
@@ -214,7 +222,8 @@ exports.hourlyClassReminders = onSchedule({
             tieneClase = true;
           }
         } else if (esFijo) {
-          if (!canceladas.includes(idClase) && !feriadosGlobales.includes(t.date) && !feriadosUser.includes(t.date)) {
+          // Para turnos fijos exigir saldo disponible (BUG-031)
+          if (clasesRestantes > 0 && !canceladas.includes(idClase) && !feriadosGlobales.includes(t.date) && !feriadosUser.includes(t.date)) {
             tieneClase = true;
           }
         }
@@ -232,7 +241,8 @@ exports.hourlyClassReminders = onSchedule({
             mensaje = `Recordá que tenés clase MAÑANA a las ${t.hour} hs.`;
           }
 
-          const notifRef = db.collection('notificaciones').doc();
+          const notifId = `notif_clase_${docSnap.id}_${idClase}_${t.type}`;
+          const notifRef = db.collection('notificaciones').doc(notifId);
           batch.set(notifRef, {
             usuarioId: docSnap.id,
             tipo: 'clase',

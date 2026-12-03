@@ -4,6 +4,7 @@ import { useAdminStore } from '../../store/adminStore';
 import CamillaCard from '../../components/specific/CamillaCard';
 import { ChevronLeft, ChevronRight, CalendarDays, Info, ToggleLeft, ToggleRight } from 'lucide-react';
 import { db } from '../../config/firebase';
+import { collection, onSnapshot } from 'firebase/firestore';
 import { registrarAsistenciaAlumno } from '../../services/turnosService';
 import { generarAgendaUsuario } from '../../utils/calendarUtils';
 
@@ -14,6 +15,16 @@ export default function AsistenciasDiarias() {
   const { usuarios, preRegistros } = useAdminStore();
   const [asistenciaHabilitada, setAsistenciaHabilitada] = useState(false);
   const [notaSeleccionada, setNotaSeleccionada] = useState(null);
+  const [feriadosGlobales, setFeriadosGlobales] = useState([]);
+
+  useEffect(() => {
+    const unsub = onSnapshot(collection(db, 'feriados'), (snap) => {
+      setFeriadosGlobales(snap.docs.map(d => d.id));
+    }, (error) => {
+      console.error('Error escuchando feriados en AsistenciasDiarias:', error);
+    });
+    return () => unsub();
+  }, []);
 
   const todosLosUsuarios = [...usuarios, ...preRegistros];
 
@@ -27,16 +38,18 @@ export default function AsistenciasDiarias() {
   const todayStringLargo = diasMapLargo[dayIndex];
   
   const fechaIsoString = `${argDate.getFullYear()}-${String(argDate.getMonth()+1).padStart(2,'0')}-${String(argDate.getDate()).padStart(2,'0')}`;
+  const esFeriadoHoy = feriadosGlobales.includes(fechaIsoString);
   
   const currentHourDecimal = argDate.getHours() + (argDate.getMinutes() / 60);
 
-  // Extraer clases del día reales usando la agenda dinámica
+  // Extraer clases del día reales usando la agenda dinámica (incluyendo feriados globales)
   const agendasHoy = useMemo(() => {
+    if (esFeriadoHoy) return [];
     // Computar las agendas de todos los usuarios pero solo hasta HOY (0 días hacia el futuro)
     const agendas = [];
     todosLosUsuarios.forEach(u => {
-      const agendaCompleta = generarAgendaUsuario(u, 0);
-      const agendaHoy = agendaCompleta.filter(t => t.fechaIsoString === fechaIsoString);
+      const agendaCompleta = generarAgendaUsuario(u, 0, feriadosGlobales);
+      const agendaHoy = agendaCompleta.filter(t => t.fechaIsoString === fechaIsoString && t.estadoEspecial !== 'feriado');
       if (agendaHoy.length > 0) {
         agendas.push({
           usuario: u,
@@ -45,16 +58,14 @@ export default function AsistenciasDiarias() {
       }
     });
     return agendas;
-  }, [todosLosUsuarios, fechaIsoString]);
+  }, [todosLosUsuarios, fechaIsoString, feriadosGlobales, esFeriadoHoy]);
 
   const clasesDelDia = useMemo(() => {
     const horarios = new Set();
     agendasHoy.forEach(item => {
       item.turnosHoy.forEach(t => horarios.add(t.hora));
     });
-    return Array.from(horarios).sort((a, b) => {
-      return parseInt(a.split(':')[0]) - parseInt(b.split(':')[0]);
-    });
+    return Array.from(horarios).sort((a, b) => a.localeCompare(b));
   }, [agendasHoy]);
 
   const [classIndex, setClassIndex] = useState(() => {
@@ -255,7 +266,13 @@ export default function AsistenciasDiarias() {
           </button>
         </div>
         
-        {!horaSeleccionada ? (
+        {esFeriadoHoy ? (
+          <div className="bg-red-50 border-2 border-dashed border-red-200 rounded-3xl p-10 text-center shadow-sm">
+            <CalendarDays className="mx-auto text-red-400 mb-3" size={40} />
+            <p className="font-bold text-red-700 text-lg mb-1">Día Feriado</p>
+            <p className="text-sm text-red-600">Las clases del día de hoy se encuentran suspendidas.</p>
+          </div>
+        ) : !horaSeleccionada ? (
           <div className="bg-white border-2 border-dashed border-gray-200 rounded-3xl p-10 text-center shadow-sm">
             <Info className="mx-auto text-gray-300 mb-3" size={40} />
             <p className="font-bold text-gray-700 text-lg mb-1">Día sin clases</p>

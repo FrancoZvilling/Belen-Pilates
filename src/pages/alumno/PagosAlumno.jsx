@@ -5,6 +5,7 @@ import { useAuthStore } from '../../store/authStore';
 import { db } from '../../config/firebase';
 import { collection, query, where, getDocs, orderBy } from 'firebase/firestore';
 import { crearNotificacion } from '../../services/notificacionesService';
+import { calcularEstadoPago } from '../../utils/calendarUtils';
 
 export default function PagosAlumno() {
   const navigate = useNavigate();
@@ -62,25 +63,13 @@ export default function PagosAlumno() {
   }, [userData]);
 
   const estadoDePago = useMemo(() => {
-    let estado = 'vencido';
-    let diasRestantes = 0;
+    const { estado, diasRestantes } = calcularEstadoPago(userData?.vencimiento_pago);
     let vencimientoFormat = 'No registrado';
-    
-    if (userData?.vencimiento_pago) {
-      const d = new Date();
-      const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
-      const todayDate = new Date(utc + (3600000 * -3));
-      todayDate.setHours(0, 0, 0, 0);
 
-      const venc = new Date(userData.vencimiento_pago + 'T12:00:00Z');
-      const diffTime = venc.getTime() - todayDate.getTime();
-      diasRestantes = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-      if (diasRestantes > 5) estado = 'pagado';
-      else if (diasRestantes >= 0) estado = 'pendiente';
-
+    if (userData?.vencimiento_pago && /^\d{4}-\d{2}-\d{2}$/.test(userData.vencimiento_pago)) {
+      const [, vm, vd] = userData.vencimiento_pago.split('-').map(Number);
       const meses = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-      vencimientoFormat = `${venc.getDate()} de ${meses[venc.getMonth()]}`;
+      vencimientoFormat = `${vd} de ${meses[vm - 1]}`;
     }
 
     return { estado, diasRestantes, vencimiento: vencimientoFormat };
@@ -158,7 +147,9 @@ export default function PagosAlumno() {
               {isPagado 
                 ? 'Tenés la mensualidad abonada correctamente. Podés disfrutar de tus clases con tranquilidad.' 
                 : isPendiente
-                ? `Tu plan actual vence en ${estadoDePago.diasRestantes} días. Te sugerimos abonar con anticipación.`
+                ? (estadoDePago.diasRestantes === 0
+                    ? 'Tu plan actual vence HOY. Te sugerimos abonar cuanto antes.'
+                    : `Tu plan actual vence en ${estadoDePago.diasRestantes} ${estadoDePago.diasRestantes === 1 ? 'día' : 'días'}. Te sugerimos abonar con anticipación.`)
                 : 'El tiempo para abonar tu mensualidad ya expiró. Por favor, regularizá tu situación.'}
             </p>
 

@@ -1,20 +1,53 @@
+// Fuente única de verdad para la grilla horaria del estudio (BUG-028)
+export const HORARIOS_POR_DIA = {
+  'Lunes':     ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00'],
+  'Martes':    ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00', '21:00'],
+  'Miércoles': ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00'],
+  'Jueves':    ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00', '21:00'],
+  'Viernes':   ['08:00', '09:00', '10:00', '11:00', '15:00', '18:00', '19:00', '20:00'],
+};
+
+/**
+ * Calcula el estado de pago y los días restantes en calendario Argentina (UTC-3),
+ * sin desfases por huso horario local ni redondeos erróneos.
+ * @param {string|null|undefined} vencimientoPago - Fecha en formato 'YYYY-MM-DD'
+ * @returns {{ estado: 'pagado'|'pendiente'|'vencido', diasRestantes: number, isVencido: boolean }}
+ */
+export const calcularEstadoPago = (vencimientoPago) => {
+  if (!vencimientoPago || typeof vencimientoPago !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(vencimientoPago)) {
+    return { estado: 'vencido', diasRestantes: -1, isVencido: true };
+  }
+
+  const argNow = new Date(Date.now() - (3 * 3600000));
+  const hoyUtcMs = Date.UTC(argNow.getUTCFullYear(), argNow.getUTCMonth(), argNow.getUTCDate());
+
+  const [y, m, d] = vencimientoPago.split('-').map(Number);
+  const vencUtcMs = Date.UTC(y, m - 1, d);
+  if (Number.isNaN(vencUtcMs)) {
+    return { estado: 'vencido', diasRestantes: -1, isVencido: true };
+  }
+
+  const diasRestantes = Math.round((vencUtcMs - hoyUtcMs) / (1000 * 60 * 60 * 24));
+
+  let estado = 'vencido';
+  if (diasRestantes > 5) estado = 'pagado';
+  else if (diasRestantes >= 0) estado = 'pendiente';
+
+  return {
+    estado,
+    diasRestantes,
+    isVencido: diasRestantes < 0
+  };
+};
+
 export const generarBolsaDeTurnos = (usuariosActivos, diasHaciaFuturo = 14, currentUserUid = null, feriadosActivos = []) => {
   const d = new Date();
   const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
   const argDate = new Date(utc + (3600000 * -3)); // UTC-3 (Argentina)
   
-  const currentMonth = argDate.getMonth();
-  const currentYear = argDate.getFullYear();
-
   const diasMapLargo = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
   
-  const horariosBase = {
-    'Lunes': ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00'],
-    'Martes': ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00', '21:00'],
-    'Miércoles': ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00'],
-    'Jueves': ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00', '21:00'],
-    'Viernes': ['08:00', '09:00', '10:00', '11:00', '15:00', '16:00', '17:00', '18:00', '19:00', '20:00']
-  };
+  const horariosBase = HORARIOS_POR_DIA;
 
   const bolsa = [];
 
@@ -53,9 +86,10 @@ export const generarBolsaDeTurnos = (usuariosActivos, diasHaciaFuturo = 14, curr
         const tieneFijo = turnos?.some(t => t.dia === diaSemanaNombre && t.hora === hora);
         if (tieneFijo) ocupacionBase++;
 
-        // 2. Cancelaciones para esta fecha exacta o morosidad
+        // 2. Cancelaciones para esta fecha exacta o morosidad (saldo 0 o vencimiento expirado) (BUG-027)
         const canceloEstaManual = user.clases_canceladas?.includes(idUnico);
-        const estaMoroso = user.clases_restantes <= 0;
+        const estaVencido = Boolean(user.vencimiento_pago && fechaIsoString > user.vencimiento_pago);
+        const estaMoroso = (user.clases_restantes ?? 0) <= 0 || estaVencido;
         const canceloEsta = canceloEstaManual || estaMoroso;
         
         if (canceloEsta && tieneFijo) cancelaciones++;
@@ -130,7 +164,6 @@ export const generarAgendaUsuario = (userData, diasHaciaFuturo = 14, feriadosAct
 
   // Recorrer los próximos días
   for (let i = 0; i <= maxDias; i++) {
-    if (limitByClasses && clasesEncontradas >= clasesObjetivo) break;
     const checkDate = new Date(argDate);
     checkDate.setDate(argDate.getDate() + i);
 
@@ -155,6 +188,9 @@ export const generarAgendaUsuario = (userData, diasHaciaFuturo = 14, feriadosAct
 
       // Si el día fue feriado (ya sea guardado históricamente o en la lista activa global)
       if (userData.feriados_disfrutados?.includes(fechaIsoString) || feriadosActivos.includes(fechaIsoString)) {
+        if (limitByClasses && clasesEncontradas >= clasesObjetivo && !esHoy) {
+          return;
+        }
         agenda.push({
           id: idTurnoUnico,
           fechaOriginal: fijo.dia,
@@ -178,9 +214,12 @@ export const generarAgendaUsuario = (userData, diasHaciaFuturo = 14, feriadosAct
       const isAvisado = registroHistorial?.estado === 'ausente_avisado';
       const isPresente = registroHistorial?.estado === 'presente';
       const isAusenteDefinitivo = registroHistorial?.estado === 'ausente';
-      const isAusente = isAusenteDefinitivo || isAvisado;
 
+      // En modo limitado por clases, acotar turnos fijos pendientes sin cortar las clases_extra (BUG-025 / BUG-026)
       if (limitByClasses && !isPresente && !isAusenteDefinitivo) {
+        if (clasesEncontradas >= clasesObjetivo) {
+          return;
+        }
         clasesEncontradas++;
       }
 
@@ -254,12 +293,12 @@ export const generarAgendaUsuario = (userData, diasHaciaFuturo = 14, feriadosAct
     });
   }
 
-  // Ordenar cronológicamente
+  // Ordenar cronológicamente (respetando horas y minutos) (BUG-029)
   agenda.sort((a, b) => {
     if (a.fechaPura.getTime() !== b.fechaPura.getTime()) {
       return a.fechaPura.getTime() - b.fechaPura.getTime();
     }
-    return parseInt(a.hora.split(':')[0]) - parseInt(b.hora.split(':')[0]);
+    return a.hora.localeCompare(b.hora);
   });
 
   return agenda;

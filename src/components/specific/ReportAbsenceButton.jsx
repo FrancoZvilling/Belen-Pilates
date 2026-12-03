@@ -5,7 +5,7 @@ import { collection, getDocs } from 'firebase/firestore';
 import { registrarInasistenciaAlumno } from '../../services/turnosService';
 import Modal from '../common/Modal';
 import { AlertCircle, Loader2, Calendar, Clock, XCircle } from 'lucide-react';
-import { generarAgendaUsuario } from '../../utils/calendarUtils';
+import { generarAgendaUsuario, calcularEstadoPago } from '../../utils/calendarUtils';
 
 export default function ReportAbsenceButton() {
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
@@ -26,23 +26,11 @@ export default function ReportAbsenceButton() {
     fetchFeriados();
   }, []);
 
-  // Calcular estado de pago
-  const isVencido = (() => {
-    if (!userData?.vencimiento_pago) return true;
-    const d = new Date();
-    const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
-    const todayDate = new Date(utc + (3600000 * -3));
-    todayDate.setHours(0, 0, 0, 0);
+  // Calcular estado de pago exacto (calendario Argentina UTC-3)
+  const { isVencido } = calcularEstadoPago(userData?.vencimiento_pago);
 
-    const venc = new Date(userData.vencimiento_pago + 'T12:00:00Z');
-    const diffTime = venc.getTime() - todayDate.getTime();
-    const diasRestantes = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-    
-    return diasRestantes < 0;
-  })();
-
-  // Si no tiene clases restantes Y está vencido, no mostrar el botón
-  if (userData?.clases_restantes <= 0 && isVencido) {
+  // Si está vencido (o sin clases), no mostrar clases vencidas ni el botón
+  if (isVencido) {
     return null;
   }
 
@@ -54,13 +42,19 @@ export default function ReportAbsenceButton() {
     const agenda = generarAgendaUsuario(userData, 14, feriadosGlobales, true);
     if (!agenda || agenda.length === 0) return [];
 
-    const d = new Date();
-    const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
-    const now = new Date(utc + (3600000 * -3)); // Arg time
+    const nowMs = Date.now();
 
     return agenda.map(turno => {
-      // Ignorar clases canceladas, registradas o feriados
-      if (turno.isCancelado || turno.isPresente || turno.isAusente || turno.estadoEspecial === 'feriado') return null;
+      // Ignorar clases canceladas, registradas, feriados o posteriores al vencimiento (ausente_pago)
+      if (
+        turno.isCancelado ||
+        turno.isPresente ||
+        turno.isAusente ||
+        turno.estadoEspecial === 'feriado' ||
+        turno.estadoEspecial === 'ausente_pago'
+      ) {
+        return null;
+      }
 
       const [y, m, day] = turno.fechaIsoString.split('-');
       const dateStr = `${day}/${m}`;
@@ -70,8 +64,8 @@ export default function ReportAbsenceButton() {
 
       const classDate = new Date(`${turno.fechaIsoString}T${turno.hora}:00-03:00`);
       
-      // Calcular diferencia en horas
-      const diffMs = classDate - now;
+      // Calcular diferencia exacta en horas
+      const diffMs = classDate.getTime() - nowMs;
       const diffHours = diffMs / (1000 * 60 * 60);
       
       // Si la clase ya pasó (o está a punto de empezar en negativo), la ignoramos

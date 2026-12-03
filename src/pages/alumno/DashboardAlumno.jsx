@@ -6,7 +6,7 @@ import Modal from '../../components/common/Modal';
 import { Bell, Calendar, CreditCard, ChevronRight, LogOut, CheckCircle, AlertCircle, AlertTriangle, XCircle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
-import { generarAgendaUsuario } from '../../utils/calendarUtils';
+import { generarAgendaUsuario, calcularEstadoPago } from '../../utils/calendarUtils';
 import { db } from '../../config/firebase';
 import { collection, query, where, orderBy, onSnapshot, getDocs } from 'firebase/firestore';
 import { marcarNotificacionesLeidas, borrarNotificacion, borrarTodasLasNotificaciones } from '../../services/notificacionesService';
@@ -64,25 +64,9 @@ export default function DashboardAlumno() {
     }
   };
 
-  // Calcula el estado de pago del alumno
+  // Calcula el estado de pago del alumno (calendario Argentina UTC-3 exacto)
   const estadoDePago = useMemo(() => {
-    let estado = 'vencido';
-    let diasRestantes = 0;
-    
-    if (userData?.vencimiento_pago) {
-      const d = new Date();
-      const utc = d.getTime() + (d.getTimezoneOffset() * 60000);
-      const todayDate = new Date(utc + (3600000 * -3));
-      todayDate.setHours(0, 0, 0, 0);
-
-      const venc = new Date(userData.vencimiento_pago + 'T12:00:00Z');
-      const diffTime = venc.getTime() - todayDate.getTime();
-      diasRestantes = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
-      if (diasRestantes > 5) estado = 'pagado';
-      else if (diasRestantes >= 0) estado = 'pendiente';
-    }
-
+    const { estado, diasRestantes } = calcularEstadoPago(userData?.vencimiento_pago);
     return { estado, diasRestantes, vencimiento: userData?.vencimiento_pago || 'No registrado' };
   }, [userData]);
 
@@ -137,7 +121,11 @@ export default function DashboardAlumno() {
             <AlertTriangle className="text-yellow-600 mr-3 flex-shrink-0 mt-0.5" size={24} />
             <div>
               <h3 className="font-bold text-yellow-800">Vencimiento Próximo</h3>
-              <p className="text-sm text-yellow-700 mt-1">Tu plan vence en {estadoDePago.diasRestantes} días. Recordá abonar a tiempo.</p>
+              <p className="text-sm text-yellow-700 mt-1">
+                {estadoDePago.diasRestantes === 0
+                  ? 'Tu plan vence HOY. Recordá abonar a tiempo.'
+                  : `Tu plan vence en ${estadoDePago.diasRestantes} ${estadoDePago.diasRestantes === 1 ? 'día' : 'días'}. Recordá abonar a tiempo.`}
+              </p>
             </div>
           </div>
         </div>

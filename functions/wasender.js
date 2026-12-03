@@ -87,7 +87,8 @@ async function sendWhatsAppMessage(rawPhone, text) {
 
     if (!response.ok) {
       console.error('[Wasender] Error devuelto por WasenderAPI:', response.status, data);
-      return { success: false, status: response.status, data };
+      const errorMsg = (data && (data.error || data.message)) || `HTTP ${response.status}`;
+      return { success: false, status: response.status, error: errorMsg, data };
     }
 
     console.log(`[Wasender] Mensaje enviado correctamente a ${sanitized}`);

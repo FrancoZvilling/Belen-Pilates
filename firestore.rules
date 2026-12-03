@@ -1,0 +1,206 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // HELPERS DE AUTENTICACIÓN Y RBAC (Loto Pilates)
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function userDocExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid));
+    }
+
+    function currentUserData() {
+      return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return userDocExists() && currentUserData().estado != 'inactivo';
+    }
+
+    function isSuperAdmin() {
+      return isActiveUser() && currentUserData().rol == 'superadmin';
+    }
+
+    function isAdmin() {
+      return isActiveUser() && currentUserData().rol == 'admin';
+    }
+
+    function isStaff() {
+      return isSuperAdmin() || isAdmin();
+    }
+
+    function authEmailLower() {
+      return request.auth.token.email is string ? request.auth.token.email.lower() : '';
+    }
+
+    // =========================================================================
+    // 1. PRE-REGISTROS (Tickets de invitación por email)
+    // =========================================================================
+    match /pre_registros/{emailId} {
+      // Permitir 'get' puntual por email exacto para validar invitación en registerWithEmail
+      // antes de crear cuenta en Auth. 'list' queda bloqueado salvo para staff (sin enumeración).
+      allow get: if true;
+      allow list: if isStaff();
+
+      // SuperAdmin puede crear cualquier pre-registro; Admin (profe) solo de alumnos
+      allow create: if isSuperAdmin() || (
+        isAdmin() &&
+        (!('rol' in request.resource.data) || request.resource.data.rol == 'alumno')
+      );
+
+      // Staff puede editar horarios/plan o archivar pre-registros (sin escalar a superadmin)
+      allow update: if isSuperAdmin() || (
+        isAdmin() &&
+        (!('rol' in request.resource.data) || request.resource.data.rol == 'alumno')
+      );
+
+      // Staff o el propio invitado al completar su migración atómica pre_registros -> usuarios
+      allow delete: if isStaff() || (isSignedIn() && authEmailLower() == emailId);
+    }
+
+    // =========================================================================
+    // 2. USUARIOS (Alumnos, Profesores y SuperAdmin)
+    // =========================================================================
+    match /usuarios/{userId} {
+      // Un usuario solo puede leer su propio perfil; el staff puede leer toda la colección
+      allow read: if isOwner(userId) || isStaff();
+
+      // Creación inicial exclusiva desde un pre-registro válido y activo del mismo email,
+      // impidiendo auto-escalado de rol, clases gratis o vencimientos falsos
+      allow create: if isSuperAdmin() || (
+        isOwner(userId) &&
+        authEmailLower() != '' &&
+        exists(/databases/$(database)/documents/pre_registros/$(authEmailLower())) &&
+        get(/databases/$(database)/documents/pre_registros/$(authEmailLower())).data.get('estado', 'activo') != 'inactivo' &&
+        request.resource.data.email == authEmailLower() &&
+        request.resource.data.estado == 'activo' &&
+        request.resource.data.rol == get(/databases/$(database)/documents/pre_registros/$(authEmailLower())).data.get('rol', 'alumno') &&
+        request.resource.data.rol != 'superadmin' &&
+        (
+          request.resource.data.rol != 'alumno' ||
+          (
+            request.resource.data.clases_restantes == 0 &&
+            !('vencimiento_pago' in request.resource.data)
+          )
+        )
+      );
+
+      // Actualización con privilegios mínimos por rol:
+      allow update: if isSuperAdmin() || (
+        // Profesor (admin) actualizando ficha de un alumno (asistencias, lazy sweep, horarios, feriados, archivar)
+        // NO puede cambiar rol, vencimiento_pago, ultimo_pago_timestamp ni observaciones_pago
+        isAdmin() &&
+        resource.data.rol == 'alumno' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'historial_asistencias',
+          'clases_restantes',
+          'turnos_fijos',
+          'plan',
+          'estado',
+          'feriados_disfrutados',
+          'feriados_sin_descuento',
+          'clases_canceladas',
+          'clases_extra'
+        ]) &&
+        request.resource.data.rol == resource.data.rol
+      ) || (
+        // Cualquier usuario activo actualizando su propio fcmToken
+        isOwner(userId) &&
+        isActiveUser() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fcmToken'])
+      ) || (
+        // Alumno activo marcando su propio presente o avisando inasistencia:
+        // NO puede tocar rol, estado, vencimiento_pago, plan, notas ni SUMAR clases_restantes
+        isOwner(userId) &&
+        isActiveUser() &&
+        resource.data.rol == 'alumno' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'historial_asistencias',
+          'clases_restantes',
+          'clases_canceladas',
+          'clases_extra',
+          'fcmToken'
+        ]) &&
+        (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['clases_restantes']) ||
+          (
+            request.resource.data.clases_restantes is number &&
+            request.resource.data.clases_restantes >= 0 &&
+            request.resource.data.clases_restantes <= resource.data.clases_restantes
+          )
+        )
+      );
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 3. HISTORIAL DE PAGOS (Sensible — Financiero)
+    // =========================================================================
+    match /pagos_historial/{pagoId} {
+      // SuperAdmin lee todos; un alumno solo puede leer sus propios comprobantes
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.alumnoId == request.auth.uid);
+      // Solo SuperAdmin puede registrar, editar o borrar pagos
+      allow create, update, delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 4. CONFIGURACIÓN GLOBAL (Precios de planes)
+    // =========================================================================
+    match /configuracion/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // 5. FERIADOS
+    // =========================================================================
+    match /feriados/{fechaId} {
+      allow read: if isSignedIn();
+      allow create, update, delete: if isStaff();
+    }
+
+    // =========================================================================
+    // 6. NOTIFICACIONES
+    // =========================================================================
+    match /notificaciones/{notifId} {
+      // SuperAdmin lee las dirigidas a 'admin'; cada usuario lee solo las suyas
+      allow read: if isSuperAdmin() || (isSignedIn() && resource.data.usuarioId == request.auth.uid);
+
+      // Staff puede crear notificaciones a alumnos; usuarios autenticados solo pueden
+      // emitir avisos legítimos hacia 'admin' (inasistencia, aviso_pago, nuevo_alumno, cambio_turno)
+      allow create: if isStaff() || (
+        isSignedIn() &&
+        request.resource.data.usuarioId == 'admin' &&
+        request.resource.data.tipo in ['inasistencia', 'aviso_pago', 'nuevo_alumno', 'cambio_turno']
+      );
+
+      // Marcar como leídas o borrar: solo el dueño o SuperAdmin (para 'admin')
+      allow update, delete: if isSuperAdmin() || (isSignedIn() && resource.data.usuarioId == request.auth.uid);
+    }
+
+    // =========================================================================
+    // 7. LOGS DE WHATSAPP (Solo escritura interna vía Cloud Functions Admin SDK)
+    // =========================================================================
+    match /whatsapp_logs/{logId} {
+      allow read: if isSuperAdmin();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // REGLA POR DEFECTO: DENEGAR TODO LO NO DECLARADO
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

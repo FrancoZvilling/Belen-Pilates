@@ -50,7 +50,10 @@ exports.sendPushNotification = onDocumentCreated('notificaciones/{docId}', async
       }
     }
 
-    if (tokens.length === 0) {
+    // Deduplicar tokens FCM para evitar envíos duplicados al mismo dispositivo (BUG-034)
+    const uniqueTokens = [...new Set(tokens)];
+
+    if (uniqueTokens.length === 0) {
       console.log('No FCM tokens found for target.');
       return;
     }
@@ -64,7 +67,7 @@ exports.sendPushNotification = onDocumentCreated('notificaciones/{docId}', async
     };
 
     const response = await getMessaging().sendEachForMulticast({
-      tokens: tokens,
+      tokens: uniqueTokens,
       data: payload.data,
     });
     console.log('Notifications sent:', response.successCount);
@@ -95,11 +98,11 @@ exports.onPagoRegistradoWhatsApp = onDocumentCreated('pagos_historial/{docId}', 
       return;
     }
 
-    // Idempotencia: Verificar que no se haya enviado ya para este comprobante
+    // Idempotencia: Verificar que no se haya enviado exitosamente ya para este comprobante (BUG-032)
     const logId = `pago_${event.params.docId}`;
     const logRef = db.collection('whatsapp_logs').doc(logId);
     const logSnap = await logRef.get();
-    if (logSnap.exists) {
+    if (logSnap.exists && logSnap.data()?.exito === true) {
       console.log(`[Pago WP] Ya se envió comprobante de WhatsApp para el pago ${event.params.docId}`);
       return;
     }

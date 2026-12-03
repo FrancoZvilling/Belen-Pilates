@@ -25,3 +25,13 @@ dist-ssr
 
 # Environment variables
 .env
+.env.*
+functions/.env
+functions/.env.*
+
+# Local QA tests and agent audit docs (never push to GitHub)
+tests/
+BRIEF_QA_TESTER.md
+plan_pruebas.md
+reporte_bugs.md
+tester.md
