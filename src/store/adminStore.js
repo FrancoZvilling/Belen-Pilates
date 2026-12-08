@@ -1,9 +1,6 @@
 import { create } from 'zustand';
 import { db } from '../config/firebase';
 import { collection, onSnapshot, doc } from 'firebase/firestore';
-import { ejecutarBarridoInasistencias } from '../services/turnosService';
-
-let hasSwept = false;
 
 export const useAdminStore = create((set) => ({
   usuarios: [],
@@ -18,7 +15,7 @@ export const useAdminStore = create((set) => ({
   unsubscribePagos: null,
   unsubscribePrecios: null,
 
-  initializeAdminListeners: () => {
+  initializeAdminListeners: (role = 'superadmin') => {
     set((state) => {
       if (state.unsubscribeUsuarios) state.unsubscribeUsuarios();
       if (state.unsubscribePreRegistros) state.unsubscribePreRegistros();
@@ -33,11 +30,6 @@ export const useAdminStore = create((set) => ({
       const inactiveUsersList = allUsers.filter(u => u.estado === 'inactivo');
       
       set({ usuarios: usersList, usuariosInactivos: inactiveUsersList, isLoading: false });
-
-      if (!hasSwept && usersList.length > 0) {
-        hasSwept = true;
-        ejecutarBarridoInasistencias(db, usersList);
-      }
     }, (error) => {
       console.error("Error fetching usuarios:", error);
     });
@@ -51,12 +43,18 @@ export const useAdminStore = create((set) => ({
       console.error("Error fetching pre_registros:", error);
     });
 
-    const unsubPagos = onSnapshot(collection(db, 'pagos_historial'), (snapshot) => {
-      const pagos = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      set({ pagosHistorial: pagos });
-    }, (error) => {
-      console.error("Error fetching pagos_historial:", error);
-    });
+    // Solo superadmin tiene permiso de lectura sobre pagos_historial en firestore.rules (BUG-052)
+    let unsubPagos = null;
+    if (role === 'superadmin') {
+      unsubPagos = onSnapshot(collection(db, 'pagos_historial'), (snapshot) => {
+        const pagos = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        set({ pagosHistorial: pagos });
+      }, (error) => {
+        console.error("Error fetching pagos_historial:", error);
+      });
+    } else {
+      set({ pagosHistorial: [] });
+    }
 
     const unsubPrecios = onSnapshot(doc(db, 'configuracion', 'precios'), (docSnap) => {
       if (docSnap.exists()) {

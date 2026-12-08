@@ -26,11 +26,12 @@ exports.sendPushNotification = onDocumentCreated('notificaciones/{docId}', async
       if (!usersSnap.empty) {
         usersSnap.forEach((doc) => {
           const user = doc.data();
-          if (user.fcmToken) tokens.push(user.fcmToken);
+          // Excluir usuarios archivados/inactivos (BUG-047)
+          if (user.estado !== 'inactivo' && user.fcmToken) tokens.push(user.fcmToken);
         });
       }
 
-      // Si es una inasistencia, también se la enviamos a los profesores (admin)
+      // Si es una inasistencia, también se la enviamos a los profesores activos (admin)
       if (data.tipo === 'inasistencia') {
         const adminSnap = await db.collection('usuarios')
           .where('rol', '==', 'admin')
@@ -38,7 +39,7 @@ exports.sendPushNotification = onDocumentCreated('notificaciones/{docId}', async
         if (!adminSnap.empty) {
           adminSnap.forEach((doc) => {
             const user = doc.data();
-            if (user.fcmToken) tokens.push(user.fcmToken);
+            if (user.estado !== 'inactivo' && user.fcmToken) tokens.push(user.fcmToken);
           });
         }
       }
@@ -46,7 +47,7 @@ exports.sendPushNotification = onDocumentCreated('notificaciones/{docId}', async
       const userDoc = await db.collection('usuarios').doc(data.usuarioId).get();
       if (userDoc.exists) {
         const user = userDoc.data();
-        if (user.fcmToken) tokens.push(user.fcmToken);
+        if (user.estado !== 'inactivo' && user.fcmToken) tokens.push(user.fcmToken);
       }
     }
 

@@ -23,15 +23,15 @@ service cloud.firestore {
     }
 
     function isActiveUser() {
-      return userDocExists() && currentUserData().estado != 'inactivo';
+      return userDocExists() && currentUserData().get('estado', 'activo') != 'inactivo';
     }
 
     function isSuperAdmin() {
-      return isActiveUser() && currentUserData().rol == 'superadmin';
+      return isActiveUser() && currentUserData().get('rol', '') == 'superadmin';
     }
 
     function isAdmin() {
-      return isActiveUser() && currentUserData().rol == 'admin';
+      return isActiveUser() && currentUserData().get('rol', '') == 'admin';
     }
 
     function isStaff() {
@@ -46,9 +46,8 @@ service cloud.firestore {
     // 1. PRE-REGISTROS (Tickets de invitación por email)
     // =========================================================================
     match /pre_registros/{emailId} {
-      // Permitir 'get' puntual por email exacto para validar invitación en registerWithEmail
-      // antes de crear cuenta en Auth. 'list' queda bloqueado salvo para staff (sin enumeración).
-      allow get: if true;
+      // Solo staff o el propio usuario autenticado con ese email puede leer su pre-registro (sin fuga de PII) (BUG-054)
+      allow get: if isStaff() || (isSignedIn() && authEmailLower() == emailId);
       allow list: if isStaff();
 
       // SuperAdmin puede crear cualquier pre-registro; Admin (profe) solo de alumnos
@@ -57,14 +56,18 @@ service cloud.firestore {
         (!('rol' in request.resource.data) || request.resource.data.rol == 'alumno')
       );
 
-      // Staff puede editar horarios/plan o archivar pre-registros (sin escalar a superadmin)
+      // Admin solo puede editar pre-registros existentes de alumnos (sin tocar staff ni escalar rol) (BUG-054)
       allow update: if isSuperAdmin() || (
         isAdmin() &&
+        resource.data.get('rol', 'alumno') == 'alumno' &&
         (!('rol' in request.resource.data) || request.resource.data.rol == 'alumno')
       );
 
-      // Staff o el propio invitado al completar su migración atómica pre_registros -> usuarios
-      allow delete: if isStaff() || (isSignedIn() && authEmailLower() == emailId);
+      // SuperAdmin, Admin (solo alumnos) o el propio invitado al completar su migración atómica (BUG-054)
+      allow delete: if isSuperAdmin() || (
+        isAdmin() &&
+        resource.data.get('rol', 'alumno') == 'alumno'
+      ) || (isSignedIn() && authEmailLower() == emailId);
     }
 
     // =========================================================================
@@ -75,7 +78,7 @@ service cloud.firestore {
       allow read: if isOwner(userId) || isStaff();
 
       // Creación inicial exclusiva desde un pre-registro válido y activo del mismo email,
-      // impidiendo auto-escalado de rol, clases gratis o vencimientos falsos
+      // impidiendo auto-escalado de rol, plan, turnos_fijos, clases gratis o vencimientos falsos (BUG-053)
       allow create: if isSuperAdmin() || (
         isOwner(userId) &&
         authEmailLower() != '' &&
@@ -88,6 +91,8 @@ service cloud.firestore {
         (
           request.resource.data.rol != 'alumno' ||
           (
+            request.resource.data.plan == get(/databases/$(database)/documents/pre_registros/$(authEmailLower())).data.get('plan', 8) &&
+            request.resource.data.turnos_fijos == get(/databases/$(database)/documents/pre_registros/$(authEmailLower())).data.get('turnos_fijos', get(/databases/$(database)/documents/pre_registros/$(authEmailLower())).data.get('turnosFijos', [])) &&
             request.resource.data.clases_restantes == 0 &&
             !('vencimiento_pago' in request.resource.data)
           )
@@ -119,7 +124,7 @@ service cloud.firestore {
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fcmToken'])
       ) || (
         // Alumno activo marcando su propio presente o avisando inasistencia:
-        // NO puede tocar rol, estado, vencimiento_pago, plan, notas ni SUMAR clases_restantes
+        // NO puede tocar rol, estado, vencimiento_pago, plan, notas, clases_extra ni SUMAR clases_restantes (BUG-053)
         isOwner(userId) &&
         isActiveUser() &&
         resource.data.rol == 'alumno' &&
@@ -127,15 +132,21 @@ service cloud.firestore {
           'historial_asistencias',
           'clases_restantes',
           'clases_canceladas',
-          'clases_extra',
           'fcmToken'
         ]) &&
+        (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['historial_asistencias']) ||
+          (
+            request.resource.data.historial_asistencias is list &&
+            request.resource.data.historial_asistencias.size() >= resource.data.get('historial_asistencias', []).size()
+          )
+        ) &&
         (
           !request.resource.data.diff(resource.data).affectedKeys().hasAny(['clases_restantes']) ||
           (
             request.resource.data.clases_restantes is number &&
             request.resource.data.clases_restantes >= 0 &&
-            request.resource.data.clases_restantes <= resource.data.clases_restantes
+            request.resource.data.clases_restantes <= resource.data.get('clases_restantes', 0)
           )
         )
       );
@@ -176,16 +187,24 @@ service cloud.firestore {
       // SuperAdmin lee las dirigidas a 'admin'; cada usuario lee solo las suyas
       allow read: if isSuperAdmin() || (isSignedIn() && resource.data.usuarioId == request.auth.uid);
 
-      // Staff puede crear notificaciones a alumnos; usuarios autenticados solo pueden
-      // emitir avisos legítimos hacia 'admin' (inasistencia, aviso_pago, nuevo_alumno, cambio_turno)
+      // Staff puede crear notificaciones a alumnos; solo usuarios ACTIVOS pueden emitir
+      // avisos legítimos hacia 'admin' (inasistencia, aviso_pago, nuevo_alumno, cambio_turno) (BUG-054)
       allow create: if isStaff() || (
-        isSignedIn() &&
+        isActiveUser() &&
         request.resource.data.usuarioId == 'admin' &&
         request.resource.data.tipo in ['inasistencia', 'aviso_pago', 'nuevo_alumno', 'cambio_turno']
       );
 
-      // Marcar como leídas o borrar: solo el dueño o SuperAdmin (para 'admin')
-      allow update, delete: if isSuperAdmin() || (isSignedIn() && resource.data.usuarioId == request.auth.uid);
+      // Usuarios activos solo pueden actualizar el campo 'leida' de sus propias notificaciones (BUG-054)
+      allow update: if isSuperAdmin() || (
+        isActiveUser() &&
+        resource.data.usuarioId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['leida']) &&
+        request.resource.data.leida is bool
+      );
+
+      // Borrar notificaciones: SuperAdmin o el propio usuario activo dueño del documento
+      allow delete: if isSuperAdmin() || (isActiveUser() && resource.data.usuarioId == request.auth.uid);
     }
 
     // =========================================================================

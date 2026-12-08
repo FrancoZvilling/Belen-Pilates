@@ -50,12 +50,16 @@ export const marcarNotificacionesLeidas = async (db, usuarioId) => {
 
     if (snapshot.empty) return;
 
-    const batch = writeBatch(db);
-    snapshot.forEach(docSnap => {
-      batch.update(docSnap.ref, { leida: true });
-    });
-
-    await batch.commit();
+    // Particionar en lotes <= 450 para respetar el límite de 500 escrituras por batch de Firestore (BUG-044)
+    const docs = snapshot.docs;
+    for (let i = 0; i < docs.length; i += 450) {
+      const chunk = docs.slice(i, i + 450);
+      const batch = writeBatch(db);
+      chunk.forEach(docSnap => {
+        batch.update(docSnap.ref, { leida: true });
+      });
+      await batch.commit();
+    }
   } catch (error) {
     console.error('Error al marcar notificaciones como leídas:', error);
   }
@@ -91,12 +95,16 @@ export const borrarTodasLasNotificaciones = async (db, usuarioId) => {
 
     if (snapshot.empty) return;
 
-    const batch = writeBatch(db);
-    snapshot.forEach(docSnap => {
-      batch.delete(docSnap.ref);
-    });
-
-    await batch.commit();
+    // Particionar en lotes <= 450 para respetar el límite de 500 escrituras por batch de Firestore (BUG-044)
+    const docs = snapshot.docs;
+    for (let i = 0; i < docs.length; i += 450) {
+      const chunk = docs.slice(i, i + 450);
+      const batch = writeBatch(db);
+      chunk.forEach(docSnap => {
+        batch.delete(docSnap.ref);
+      });
+      await batch.commit();
+    }
   } catch (error) {
     console.error('Error al borrar todas las notificaciones:', error);
   }

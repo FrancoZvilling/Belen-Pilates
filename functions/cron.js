@@ -2,6 +2,41 @@ const { onSchedule } = require("firebase-functions/v2/scheduler");
 const { getFirestore } = require("firebase-admin/firestore");
 const { sendWhatsAppMessage } = require("./wasender");
 
+const isValidIsoDate = (fecha) => {
+  if (typeof fecha !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return false;
+  const [y, m, d] = fecha.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+};
+
+/**
+ * Escribe operaciones en Firestore particionadas en lotes <= 450 para evitar el límite de 500 ops por batch (BUG-048).
+ */
+const commitBatchedOperations = async (db, operations, maxOpsPerBatch = 450) => {
+  for (let i = 0; i < operations.length; i += maxOpsPerBatch) {
+    const chunk = operations.slice(i, i + maxOpsPerBatch);
+    const batch = db.batch();
+    for (const op of chunk) {
+      if (op.type === 'update') {
+        batch.update(op.ref, op.data);
+      } else if (op.type === 'delete') {
+        batch.delete(op.ref);
+      } else {
+        batch.set(op.ref, op.data);
+      }
+    }
+    await batch.commit();
+  }
+};
+
+const commitBatchedSets = async (db, items, maxOpsPerBatch = 450) => {
+  return commitBatchedOperations(
+    db,
+    items.map((item) => ({ type: 'set', ref: item.ref, data: item.data })),
+    maxOpsPerBatch
+  );
+};
+
 exports.dailyPaymentReminders = onSchedule({
   schedule: '0 9 * * *', // 9:00 AM every day
   timeZone: 'America/Argentina/Buenos_Aires'
@@ -21,13 +56,12 @@ exports.dailyPaymentReminders = onSchedule({
       .where('estado', '==', 'activo')
       .get();
 
-    const batch = db.batch();
-    let notifsAdded = 0;
+    const notifOps = [];
     const wpQueue = [];
 
-    usersSnap.forEach((docSnap) => {
+    for (const docSnap of usersSnap.docs) {
       const user = docSnap.data();
-      if (!user.vencimiento_pago) return;
+      if (!isValidIsoDate(user.vencimiento_pago)) continue;
 
       const venc = new Date(user.vencimiento_pago + 'T12:00:00Z');
       const vencUtc3 = new Date(venc.getTime() - (3 * 3600000));
@@ -66,19 +100,24 @@ exports.dailyPaymentReminders = onSchedule({
         wpTexto = `¡Hola, ${primerNombre}! Te avisamos que tu mes de clases vence HOY (${fechaVencArg}). 🌸\n\nRecordá que para poder continuar asistiendo y mantener tus turnos fijos asignados, es necesario regularizar la cuota correspondiente a tu plan de ${plan} clases ($${montoStr}).\n\nAlias para transferir: Belenpilates\nPor favor, envianos el comprobante ni bien realices la transferencia para actualizar tu ficha. ¡Muchas gracias!`;
       }
 
-      // 1. Notificación Push en la App con ID determinístico para idempotencia (BUG-033)
+      // 1. Notificación Push en la App con ID determinístico sin sobrescribir leida: true (BUG-033 / BUG-050)
       if (titulo && mensaje) {
         const notifId = `notif_pago_${docSnap.id}_${hoyStr}_${reminderType}`;
         const notifRef = db.collection('notificaciones').doc(notifId);
-        batch.set(notifRef, {
-          usuarioId: docSnap.id,
-          tipo: diffDays === 0 ? 'vencido' : 'vencimiento_proximo',
-          titulo: titulo,
-          mensaje: mensaje,
-          leida: false,
-          fecha: new Date().toISOString()
-        });
-        notifsAdded++;
+        const existingSnap = await notifRef.get();
+        if (!existingSnap.exists) {
+          notifOps.push({
+            ref: notifRef,
+            data: {
+              usuarioId: docSnap.id,
+              tipo: diffDays === 0 ? 'vencido' : 'vencimiento_proximo',
+              titulo: titulo,
+              mensaje: mensaje,
+              leida: false,
+              fecha: new Date().toISOString()
+            }
+          });
+        }
       }
 
       // 2. Notificación por WhatsApp
@@ -92,11 +131,16 @@ exports.dailyPaymentReminders = onSchedule({
           hoyStr: hoyStr
         });
       }
-    });
+    }
 
-    if (notifsAdded > 0) {
-      await batch.commit();
-      console.log(`[Cron] Se crearon ${notifsAdded} notificaciones push de pago.`);
+    // Aislar escritura de notificaciones Push (particionada <=450) para nunca abortar la cola de WhatsApp (BUG-048)
+    if (notifOps.length > 0) {
+      try {
+        await commitBatchedSets(db, notifOps);
+        console.log(`[Cron] Se crearon ${notifOps.length} notificaciones push de pago.`);
+      } catch (pushErr) {
+        console.error("[Cron] Error al guardar notificaciones push de pago:", pushErr);
+      }
     }
 
     // Procesar cola de WhatsApp de forma secuencial y protegida
@@ -176,13 +220,12 @@ exports.hourlyClassReminders = onSchedule({
       .where('estado', '==', 'activo')
       .get();
 
-    const batch = db.batch();
-    let notifsAdded = 0;
+    const notifOps = [];
 
-    usersSnap.forEach((docSnap) => {
+    for (const docSnap of usersSnap.docs) {
       const user = docSnap.data();
-      // Sin vencimiento_pago registrado no corresponde enviar recordatorios de clase (BUG-031)
-      if (!user.vencimiento_pago) return;
+      // Sin vencimiento_pago válido no corresponde enviar recordatorios de clase (BUG-031 / BUG-049)
+      if (!isValidIsoDate(user.vencimiento_pago)) continue;
 
       const canceladas = user.clases_canceladas || [];
       const extra = user.clases_extra || [];
@@ -194,6 +237,7 @@ exports.hourlyClassReminders = onSchedule({
       let vencDate = new Date(user.vencimiento_pago + 'T12:00:00Z');
       vencDate = new Date(vencDate.getTime() - (3 * 3600000));
       vencDate.setUTCHours(0,0,0,0);
+      if (Number.isNaN(vencDate.getTime())) continue;
 
       const targets = [
         { type: '2h', date: tgt2.tDate, hour: tgt2.tHour, dayStr: t2DayStr, timeObj: tgt2.t },
@@ -218,7 +262,8 @@ exports.hourlyClassReminders = onSchedule({
         const esExtra = extra.includes(idClase);
 
         if (esExtra) {
-          if (!feriadosGlobales.includes(t.date)) {
+          // Respetar cancelaciones también sobre clases_extra (BUG-049)
+          if (!canceladas.includes(idClase) && !feriadosGlobales.includes(t.date)) {
             tieneClase = true;
           }
         } else if (esFijo) {
@@ -243,24 +288,231 @@ exports.hourlyClassReminders = onSchedule({
 
           const notifId = `notif_clase_${docSnap.id}_${idClase}_${t.type}`;
           const notifRef = db.collection('notificaciones').doc(notifId);
-          batch.set(notifRef, {
-            usuarioId: docSnap.id,
-            tipo: 'clase',
-            titulo: titulo,
-            mensaje: mensaje,
-            leida: false,
-            fecha: new Date().toISOString()
-          });
-          notifsAdded++;
+          // Preservar estado leida: true si el documento ya fue creado en una ejecución previa (BUG-050)
+          const existingSnap = await notifRef.get();
+          if (!existingSnap.exists) {
+            notifOps.push({
+              ref: notifRef,
+              data: {
+                usuarioId: docSnap.id,
+                tipo: 'clase',
+                titulo: titulo,
+                mensaje: mensaje,
+                leida: false,
+                fecha: new Date().toISOString()
+              }
+            });
+          }
         }
       }
-    });
+    }
 
-    if (notifsAdded > 0) {
-      await batch.commit();
-      console.log(`[Cron] Se crearon ${notifsAdded} recordatorios de clases.`);
+    if (notifOps.length > 0) {
+      await commitBatchedSets(db, notifOps);
+      console.log(`[Cron] Se crearon ${notifOps.length} recordatorios de clases.`);
     }
   } catch (error) {
     console.error("[Cron] Error en hourlyClassReminders:", error);
+  }
+});
+
+/**
+ * Barrido Automático de Inasistencias en el servidor (reemplaza al Lazy Sweep del cliente).
+ * Corre cada hora a los :15 de Lunes a Viernes entre 09:15 y 23:15 (Argentina UTC-3).
+ * Revisa los últimos 7 días en orden cronológico, respeta +1h real, feriados (fail-closed),
+ * fecha_registro, ultimo_pago_timestamp, vencimiento_pago, clases_canceladas y ausente_avisado.
+ */
+exports.hourlyAbsenceSweep = onSchedule({
+  schedule: '15 9-23 * * 1-5',
+  timeZone: 'America/Argentina/Buenos_Aires'
+}, async (event) => {
+  const db = getFirestore();
+  const ahoraMs = Date.now();
+  const argDate = new Date(ahoraMs - (3 * 3600000));
+
+  const currentHourDecimal = argDate.getUTCHours() + (argDate.getUTCMinutes() / 60);
+  const diasMapLargo = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
+
+  // Cargar feriados globales en modo fail-closed: si falla, abortar sin penalizar
+  let feriadosGlobales = [];
+  try {
+    const snapFeriados = await db.collection('feriados').get();
+    feriadosGlobales = snapFeriados.docs.map(docSnap => docSnap.id);
+  } catch (error) {
+    console.error("[Cron Sweep] Error al leer feriados — abortando barrido (fail-closed):", error);
+    return;
+  }
+
+  try {
+    const usersSnap = await db.collection('usuarios')
+      .where('rol', '==', 'alumno')
+      .where('estado', '==', 'activo')
+      .get();
+
+    const operations = [];
+    let modificaciones = 0;
+
+    for (const docSnap of usersSnap.docs) {
+      const usuario = docSnap.data();
+      if (usuario.rol !== 'alumno' || usuario.estado === 'inactivo') continue;
+      if (!isValidIsoDate(usuario.vencimiento_pago)) continue;
+
+      const fechaRegistroDate = usuario.fecha_registro ? new Date(usuario.fecha_registro) : null;
+      const tieneFechaRegistroValida = fechaRegistroDate && !Number.isNaN(fechaRegistroDate.getTime());
+      const ultimoPagoMs = typeof usuario.ultimo_pago_timestamp === 'number' && Number.isFinite(usuario.ultimo_pago_timestamp)
+        ? usuario.ultimo_pago_timestamp
+        : null;
+
+      let limiteInferiorMs = null;
+      if (tieneFechaRegistroValida) {
+        limiteInferiorMs = fechaRegistroDate.getTime();
+      }
+      if (ultimoPagoMs !== null) {
+        // No descontar clases del nuevo ciclo pagado por faltas anteriores al último pago
+        limiteInferiorMs = limiteInferiorMs === null ? ultimoPagoMs : Math.max(limiteInferiorMs, ultimoPagoMs);
+      }
+
+      let clasesRestantes = usuario.clases_restantes ?? 0;
+      let historial = (usuario.historial_asistencias || []).map(h => ({ ...h }));
+      let userModified = false;
+      const nuevasInasistencias = [];
+
+      const turnosFijos = usuario.turnos_fijos || usuario.turnosFijos || [];
+      const clasesExtra = usuario.clases_extra || [];
+      const clasesCanceladas = usuario.clases_canceladas || [];
+      const feriadosDisfrutados = usuario.feriados_disfrutados || [];
+
+      // Chequear los últimos 7 días en orden cronológico (más antiguo primero: i=7 -> i=0)
+      for (let i = 7; i >= 0; i--) {
+        const iterDate = new Date(Date.UTC(
+          argDate.getUTCFullYear(),
+          argDate.getUTCMonth(),
+          argDate.getUTCDate() - i
+        ));
+
+        const dayIndex = iterDate.getUTCDay();
+        const iterStringLargo = diasMapLargo[dayIndex];
+        const fechaIsoString = `${iterDate.getUTCFullYear()}-${String(iterDate.getUTCMonth() + 1).padStart(2, '0')}-${String(iterDate.getUTCDate()).padStart(2, '0')}`;
+
+        // Omitir fechas posteriores al vencimiento del abono
+        if (fechaIsoString > usuario.vencimiento_pago) continue;
+
+        const fijosDelDia = turnosFijos
+          .filter(t => t.dia === iterStringLargo && typeof t.hora === 'string')
+          .map(t => ({ hora: t.hora, esExtra: false }));
+        const extrasDelDia = clasesExtra
+          .filter(e => typeof e === 'string' && e.startsWith(fechaIsoString + '_'))
+          .map(e => ({ hora: e.split('_')[1], esExtra: true }))
+          .filter(e => Boolean(e.hora));
+
+        const clasesDelDia = [...fijosDelDia, ...extrasDelDia].sort((a, b) => a.hora.localeCompare(b.hora));
+
+        for (const clase of clasesDelDia) {
+          // Omitir clases anteriores a la fecha/hora de registro o al último pago
+          if (limiteInferiorMs !== null) {
+            const classStartDate = new Date(`${fechaIsoString}T${clase.hora}:00-03:00`);
+            if (!Number.isNaN(classStartDate.getTime()) && classStartDate.getTime() < limiteInferiorMs) {
+              continue;
+            }
+          }
+
+          // Incluir minutos reales en el cálculo de +1h
+          const [classHourPart, classMinPart] = clase.hora.split(':');
+          const classStartDecimal = parseInt(classHourPart, 10) + ((parseInt(classMinPart, 10) || 0) / 60);
+
+          let claseYaPaso = false;
+          if (i === 0) {
+            if (currentHourDecimal >= classStartDecimal + 1) {
+              claseYaPaso = true;
+            }
+          } else {
+            claseYaPaso = true;
+          }
+
+          if (!claseYaPaso) continue;
+
+          const idTurnoUnico = `${fechaIsoString}_${clase.hora}`;
+
+          // Respetar feriados globales y cancelaciones tanto para fijos como extra
+          if (feriadosGlobales.includes(fechaIsoString)) continue;
+          if (clasesCanceladas.includes(idTurnoUnico)) continue;
+          if (!clase.esExtra && feriadosDisfrutados.includes(fechaIsoString)) continue;
+
+          const registroExistente = historial.find(h => h.fecha === fechaIsoString && h.hora === clase.hora);
+
+          if (registroExistente && registroExistente.estado === 'ausente_avisado' && !registroExistente.descontada) {
+            // El alumno avisó con anticipación: efectivizar descuento con piso en 0 sin notificar
+            registroExistente.estado = 'ausente';
+            registroExistente.descontada = true;
+            if (!clase.esExtra) {
+              clasesRestantes = Math.max(0, clasesRestantes - 1);
+            }
+            userModified = true;
+          } else if (!registroExistente) {
+            if (clase.esExtra || clasesRestantes > 0) {
+              historial.push({
+                fecha: fechaIsoString,
+                hora: clase.hora,
+                estado: 'ausente',
+                descontada: true,
+                motivo: 'automatico_cron',
+                timestamp: new Date().toISOString()
+              });
+
+              if (!clase.esExtra) {
+                clasesRestantes = Math.max(0, clasesRestantes - 1);
+              }
+              userModified = true;
+              nuevasInasistencias.push({ fecha: fechaIsoString, hora: clase.hora, dia: iterStringLargo });
+            }
+          }
+        }
+      }
+
+      if (userModified) {
+        operations.push({
+          type: 'update',
+          ref: docSnap.ref,
+          data: {
+            clases_restantes: clasesRestantes,
+            historial_asistencias: historial
+          }
+        });
+
+        for (const inasistencia of nuevasInasistencias) {
+          const [yy, mm, dd] = inasistencia.fecha.split('-');
+          const fechaFormateada = `${dd}-${mm}-${yy}`;
+          const horaSlug = inasistencia.hora.replace(':', '');
+          const notifId = `notif_inasist_${docSnap.id}_${inasistencia.fecha}_${horaSlug}`;
+          const notifRef = db.collection('notificaciones').doc(notifId);
+
+          // Idempotencia: no duplicar notificación ni pisar leida: true
+          const existingSnap = await notifRef.get();
+          if (!existingSnap.exists) {
+            operations.push({
+              type: 'set',
+              ref: notifRef,
+              data: {
+                usuarioId: docSnap.id,
+                tipo: 'inasistencia',
+                titulo: 'Inasistencia Automática',
+                mensaje: `Se ha registrado una inasistencia a tu clase del día ${inasistencia.dia} (${fechaFormateada}).`,
+                leida: false,
+                fecha: new Date().toISOString()
+              }
+            });
+          }
+        }
+
+        modificaciones++;
+      }
+    }
+
+    if (operations.length > 0) {
+      await commitBatchedOperations(db, operations);
+      console.log(`[Cron Sweep] Se aplicaron inasistencias automáticas a ${modificaciones} alumnos.`);
+    }
+  } catch (error) {
+    console.error("[Cron Sweep] Error en hourlyAbsenceSweep:", error);
   }
 });

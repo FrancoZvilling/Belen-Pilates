@@ -7,6 +7,13 @@ export const HORARIOS_POR_DIA = {
   'Viernes':   ['08:00', '09:00', '10:00', '11:00', '15:00', '18:00', '19:00', '20:00'],
 };
 
+const isValidIsoDate = (fecha) => {
+  if (typeof fecha !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return false;
+  const [y, m, d] = fecha.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+};
+
 /**
  * Calcula el estado de pago y los días restantes en calendario Argentina (UTC-3),
  * sin desfases por huso horario local ni redondeos erróneos.
@@ -14,7 +21,8 @@ export const HORARIOS_POR_DIA = {
  * @returns {{ estado: 'pagado'|'pendiente'|'vencido', diasRestantes: number, isVencido: boolean }}
  */
 export const calcularEstadoPago = (vencimientoPago) => {
-  if (!vencimientoPago || typeof vencimientoPago !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(vencimientoPago)) {
+  // Validación estricta de fecha calendario real (evita rollover de 2026-02-31 o 2026-15-45) (BUG-046)
+  if (!isValidIsoDate(vencimientoPago)) {
     return { estado: 'vencido', diasRestantes: -1, isVencido: true };
   }
 
@@ -79,28 +87,37 @@ export const generarBolsaDeTurnos = (usuariosActivos, diasHaciaFuturo = 14, curr
       let esClaseDelUsuario = false;
 
       usuariosActivos.forEach(user => {
-        if (user.rol !== 'alumno') return;
+        // Ignorar no-alumnos e inactivos/archivados (BUG-045)
+        if (user.rol !== 'alumno' || user.estado === 'inactivo') return;
 
         // 1. Ocupación Base (tiene el turno fijo)
         const turnos = user.turnos_fijos || user.turnosFijos;
         const tieneFijo = turnos?.some(t => t.dia === diaSemanaNombre && t.hora === hora);
         if (tieneFijo) ocupacionBase++;
 
-        // 2. Cancelaciones para esta fecha exacta o morosidad (saldo 0 o vencimiento expirado) (BUG-027)
+        // 2. Cancelaciones para esta fecha exacta, aviso de inasistencia o morosidad (BUG-027 / BUG-045)
         const canceloEstaManual = user.clases_canceladas?.includes(idUnico);
-        const estaVencido = Boolean(user.vencimiento_pago && fechaIsoString > user.vencimiento_pago);
+        const avisoAusencia = Boolean(
+          user.historial_asistencias?.some(
+            h => h.fecha === fechaIsoString && h.hora === hora && (h.estado === 'ausente_avisado' || h.estado === 'ausente')
+          )
+        );
+        const tieneVencValido = isValidIsoDate(user.vencimiento_pago);
+        const sinVencEnActivo = user.estado === 'activo' && !user.vencimiento_pago;
+        const vencCorrupto = Boolean(user.vencimiento_pago) && !tieneVencValido;
+        const estaVencido = sinVencEnActivo || vencCorrupto || (tieneVencValido && fechaIsoString > user.vencimiento_pago);
         const estaMoroso = (user.clases_restantes ?? 0) <= 0 || estaVencido;
-        const canceloEsta = canceloEstaManual || estaMoroso;
+        const canceloEsta = canceloEstaManual || avisoAusencia || estaMoroso;
         
         if (canceloEsta && tieneFijo) cancelaciones++;
 
-        // 3. Extras para esta fecha exacta (recuperaciones o swaps de llegada)
-        const sumoEsta = user.clases_extra?.includes(idUnico);
+        // 3. Extras para esta fecha exacta (excluyendo canceladas o con aviso) (BUG-037 / BUG-045)
+        const sumoEsta = Boolean(user.clases_extra?.includes(idUnico)) && !canceloEstaManual && !avisoAusencia;
         if (sumoEsta && !estaMoroso) extraOcupantes++;
 
         // 4. Chequear si esta clase pertenece al usuario que está buscando en la bolsa
         if (currentUserUid && user.id === currentUserUid) {
-          if (canceloEstaManual) esClaseDelUsuario = true; // La canceló, no puede volver a anotarse
+          if (canceloEstaManual || avisoAusencia) esClaseDelUsuario = true; // La canceló o avisó falta, no puede volver a anotarse
           if (tieneFijo && !canceloEsta) esClaseDelUsuario = true; // Ya va fijo a esta clase
           if (sumoEsta && !estaMoroso) esClaseDelUsuario = true; // Ya va como extra
         }
@@ -144,7 +161,8 @@ export const generarAgendaUsuario = (userData, diasHaciaFuturo = 14, feriadosAct
   if (!userData || userData.estado === 'inactivo') return [];
 
   let venc = null;
-  if (userData.vencimiento_pago) {
+  // Validar vencimiento_pago estricto; fechas corruptas o imposibles se tratan como vencidas (BUG-046)
+  if (isValidIsoDate(userData.vencimiento_pago)) {
     venc = new Date(userData.vencimiento_pago + 'T12:00:00Z');
     // Normalizamos el vencimiento a medianoche para comparaciones
     venc.setHours(0, 0, 0, 0);
@@ -245,6 +263,8 @@ export const generarAgendaUsuario = (userData, diasHaciaFuturo = 14, feriadosAct
     // Ahora buscar si tiene clases extra este día exacto
     userData.clases_extra?.forEach(extra => {
       if (extra.startsWith(fechaIsoString)) {
+        // Defensa ante clases_extra canceladas (BUG-037)
+        if (userData.clases_canceladas?.includes(extra)) return;
         const horaExtra = extra.split('_')[1];
         
         // Chequear historial

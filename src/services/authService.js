@@ -31,8 +31,12 @@ export const loginWithGoogle = async () => {
       const preRegistroSnap = await getDoc(preRegistroRef);
 
       if (!preRegistroSnap.exists()) {
-        // No está en la lista de invitados. Borrar la cuenta que Google acaba de crear
-        await user.delete();
+        // No está en la lista de invitados. Intentar borrar la cuenta creada y siempre cerrar sesión (BUG-043)
+        try {
+          if (typeof user.delete === 'function') await user.delete();
+        } catch (delErr) {
+          console.error("No se pudo eliminar cuenta Auth no invitada:", delErr);
+        }
         await signOut(auth);
         const error = new Error('not-invited');
         error.code = 'custom/not-invited';
@@ -41,9 +45,13 @@ export const loginWithGoogle = async () => {
 
       const preData = preRegistroSnap.data();
 
-      // Rechazar pre-registros archivados (BUG-003)
+      // Rechazar pre-registros archivados (BUG-003 / BUG-043)
       if (preData.estado === 'inactivo') {
-        await user.delete();
+        try {
+          if (typeof user.delete === 'function') await user.delete();
+        } catch (delErr) {
+          console.error("No se pudo eliminar cuenta Auth inactiva:", delErr);
+        }
         await signOut(auth);
         throw new Error('Esta cuenta ha sido desactivada por el administrador.');
       }
@@ -211,28 +219,68 @@ export const loginWithEmail = async (email, password, rememberMe) => {
 export const registerWithEmail = async (email, password, nombre) => {
   try {
     const emailId = email.trim().toLowerCase();
-
     const preRegistroRef = doc(db, 'pre_registros', emailId);
-    const preRegistroSnap = await getDoc(preRegistroRef);
 
-    if (!preRegistroSnap.exists()) {
-      const error = new Error('not-invited');
-      error.code = 'custom/not-invited';
-      throw error;
+    let preRegistroSnap = null;
+    let user = null;
+
+    // 1. Intentar pre-validación antes de crear cuenta en Auth (entornos sin restricción de lectura previa).
+    // En producción con firestore.rules estrictas (BUG-054: pre_registros/{emailId} solo legible por el propio
+    // usuario autenticado o staff), getDoc anónimo retorna 'permission-denied'; en ese caso autenticamos con
+    // email normalizado, verificamos pre_registros/{emailId} y hacemos rollback si no está invitado/activo.
+    try {
+      preRegistroSnap = await getDoc(preRegistroRef);
+    } catch (preErr) {
+      if (preErr?.code !== 'permission-denied') {
+        throw preErr;
+      }
+    }
+
+    if (preRegistroSnap) {
+      if (!preRegistroSnap.exists()) {
+        const error = new Error('not-invited');
+        error.code = 'custom/not-invited';
+        throw error;
+      }
+
+      const preDataCheck = preRegistroSnap.data();
+      // Rechazar pre-registros archivados antes de crear la cuenta en Auth (BUG-003)
+      if (preDataCheck.estado === 'inactivo') {
+        throw new Error('Esta cuenta ha sido desactivada por el administrador.');
+      }
+
+      // 2. Si está invitado, le creamos la cuenta en Authentication usando email normalizado (BUG-043)
+      const result = await createUserWithEmailAndPassword(auth, emailId, password);
+      user = result.user;
+    } else {
+      const result = await createUserWithEmailAndPassword(auth, emailId, password);
+      user = result.user;
+
+      try {
+        preRegistroSnap = await getDoc(preRegistroRef);
+      } catch (readErr) {
+        try { if (typeof user.delete === 'function') await user.delete(); } catch (_) {}
+        try { await signOut(auth); } catch (_) {}
+        throw readErr;
+      }
+
+      if (!preRegistroSnap.exists()) {
+        try { if (typeof user.delete === 'function') await user.delete(); } catch (_) {}
+        try { await signOut(auth); } catch (_) {}
+        const error = new Error('not-invited');
+        error.code = 'custom/not-invited';
+        throw error;
+      }
+
+      if (preRegistroSnap.data().estado === 'inactivo') {
+        try { if (typeof user.delete === 'function') await user.delete(); } catch (_) {}
+        try { await signOut(auth); } catch (_) {}
+        throw new Error('Esta cuenta ha sido desactivada por el administrador.');
+      }
     }
 
     const preData = preRegistroSnap.data();
-
-    // Rechazar pre-registros archivados antes de crear la cuenta en Auth (BUG-003)
-    if (preData.estado === 'inactivo') {
-      throw new Error('Esta cuenta ha sido desactivada por el administrador.');
-    }
-
     const rolAsignado = preData.rol || 'alumno';
-
-    // 2. Si está invitado, le creamos la cuenta en Authentication
-    const result = await createUserWithEmailAndPassword(auth, email, password);
-    const user = result.user;
 
     // 3. Escribir los datos en la colección "usuarios" de forma atómica (BUG-004)
     const userRef = doc(db, 'usuarios', user.uid);
@@ -254,7 +302,14 @@ export const registerWithEmail = async (email, password, nombre) => {
     const batch = writeBatch(db);
     batch.set(userRef, userDocData);
     batch.delete(preRegistroRef);
-    await batch.commit();
+    try {
+      await batch.commit();
+    } catch (batchErr) {
+      // Rollback de cuenta Auth huérfana si falla la persistencia en Firestore (BUG-043)
+      try { if (typeof user.delete === 'function') await user.delete(); } catch (_) {}
+      try { await signOut(auth); } catch (_) {}
+      throw batchErr;
+    }
 
     // Enviar notificación al administrador si es un alumno nuevo
     if (rolAsignado === 'alumno') {

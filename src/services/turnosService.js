@@ -63,7 +63,10 @@ export const cancelarClaseAnticipada = async (db, uid, idTurno) => {
         clases_canceladas: [...canceladas, idTurno]
       };
 
-      if (!esExtra) {
+      if (esExtra) {
+        // Remover de clases_extra para no dejar la clase activa en agenda/bolsa/sweep (BUG-037)
+        updateData.clases_extra = (data.clases_extra || []).filter(e => e !== idTurno);
+      } else {
         updateData.clases_restantes = Math.max(0, clasesRestantes - 1);
       }
 
@@ -87,6 +90,28 @@ export const cancelarClaseAnticipada = async (db, uid, idTurno) => {
  * @param {string} idTurnoOrigen - ID del turno viejo "YYYY-MM-DD_HH:MM"
  */
 export const intercambiarTurno = async (db, uid, idTurnoDestino, idTurnoOrigen) => {
+  // Validar formato estricto YYYY-MM-DD_HH:MM y que origen !== destino (BUG-041)
+  if (!uid || typeof idTurnoDestino !== 'string' || typeof idTurnoOrigen !== 'string') {
+    return { success: false, error: "Parámetros de intercambio inválidos." };
+  }
+  const [fechaDestino, horaDestino, ...restD] = idTurnoDestino.split('_');
+  const [fechaOrigen, horaOrigen, ...restO] = idTurnoOrigen.split('_');
+  if (
+    restD.length > 0 || restO.length > 0 ||
+    !isValidIsoDate(fechaDestino) || !isValidHora(horaDestino) ||
+    !isValidIsoDate(fechaOrigen) || !isValidHora(horaOrigen)
+  ) {
+    return { success: false, error: "Formato de turno inválido. Debe ser YYYY-MM-DD_HH:MM." };
+  }
+  if (idTurnoDestino === idTurnoOrigen) {
+    return { success: false, error: "El turno de destino no puede ser igual al turno de origen." };
+  }
+
+  const classOrigenStart = new Date(`${fechaOrigen}T${horaOrigen}:00-03:00`);
+  if (Number.isNaN(classOrigenStart.getTime()) || classOrigenStart.getTime() <= Date.now()) {
+    return { success: false, error: "No podés intercambiar una clase que ya comenzó o finalizó." };
+  }
+
   const userRef = doc(db, 'usuarios', uid);
   let userName = "Un alumno";
 
@@ -96,12 +121,30 @@ export const intercambiarTurno = async (db, uid, idTurnoDestino, idTurnoOrigen) 
       if (!userDoc.exists()) throw new Error("Usuario no encontrado");
 
       const data = userDoc.data();
+      if (data.rol && data.rol !== 'alumno') {
+        throw new Error("Solo los alumnos pueden intercambiar turnos.");
+      }
+      if (data.estado === 'inactivo') {
+        throw new Error("Tu cuenta se encuentra inactiva.");
+      }
+
       userName = `${data.nombre || ''} ${data.apellido || ''}`.trim() || "Un alumno";
       
       const canceladas = data.clases_canceladas || [];
       const extras = data.clases_extra || [];
+      const historial = data.historial_asistencias || [];
 
       const clasesRestantes = data.clases_restantes ?? 0;
+
+      if (clasesRestantes <= 0) {
+        throw new Error("No tenés clases restantes disponibles para intercambiar.");
+      }
+      if (data.vencimiento_pago && (!isValidIsoDate(data.vencimiento_pago) || fechaOrigen > data.vencimiento_pago || fechaDestino > data.vencimiento_pago)) {
+        throw new Error("Tu mensualidad no cubre las fechas del intercambio.");
+      }
+      if (historial.some(h => h.fecha === fechaOrigen && h.hora === horaOrigen)) {
+        throw new Error("No podés intercambiar una clase que ya tiene asistencia o inasistencia registrada.");
+      }
 
       if (canceladas.includes(idTurnoOrigen)) {
         throw new Error("Ya cancelaste el turno de origen anteriormente.");
@@ -181,15 +224,35 @@ export const registrarAsistenciaAlumno = async (db, uid, fechaIsoString, horaTur
   }
 
   const userRef = doc(db, 'usuarios', uid);
+  const feriadoRef = doc(db, 'feriados', fechaIsoString);
   
   try {
     await runTransaction(db, async (transaction) => {
       const userDoc = await transaction.get(userRef);
+      const feriadoDoc = await transaction.get(feriadoRef);
       if (!userDoc.exists()) throw new Error("Usuario no encontrado");
 
       const data = userDoc.data();
+      // Validar rol y estado activo (BUG-038)
+      if (data.rol && data.rol !== 'alumno') {
+        throw new Error("Solo los alumnos pueden registrar asistencia.");
+      }
+      if (data.estado === 'inactivo') {
+        throw new Error("Tu cuenta se encuentra inactiva.");
+      }
+
+      const idTurno = `${fechaIsoString}_${horaTurno}`;
+
+      // Rechazar días feriado y clases ya canceladas para evitar doble descuento (BUG-038)
+      if (feriadoDoc.exists() || data.feriados_disfrutados?.includes(fechaIsoString)) {
+        throw new Error("No podés registrar asistencia en un día feriado.");
+      }
+      if ((data.clases_canceladas || []).includes(idTurno)) {
+        throw new Error("Esta clase fue cancelada previamente.");
+      }
+
       const clasesRestantes = data.clases_restantes ?? 0;
-      const esExtra = data.clases_extra?.includes(`${fechaIsoString}_${horaTurno}`);
+      const esExtra = data.clases_extra?.includes(idTurno);
 
       // Validar vigencia de pago (BUG-006)
       if (!data.vencimiento_pago || fechaIsoString > data.vencimiento_pago) {
@@ -270,13 +333,34 @@ export const registrarInasistenciaAlumno = async (db, uid, fechaIsoString, horaT
   }
 
   const userRef = doc(db, 'usuarios', uid);
+  const feriadoRef = doc(db, 'feriados', fechaIsoString);
   
   try {
     await runTransaction(db, async (transaction) => {
       const userDoc = await transaction.get(userRef);
+      const feriadoDoc = await transaction.get(feriadoRef);
       if (!userDoc.exists()) throw new Error("Usuario no encontrado");
 
       const data = userDoc.data();
+      // Validar rol, estado activo, saldo disponible y feriados/cancelaciones (BUG-039)
+      if (data.rol && data.rol !== 'alumno') {
+        throw new Error("Solo los alumnos pueden avisar inasistencias.");
+      }
+      if (data.estado === 'inactivo') {
+        throw new Error("Tu cuenta se encuentra inactiva.");
+      }
+
+      const idTurno = `${fechaIsoString}_${horaTurno}`;
+      const esExtra = data.clases_extra?.includes(idTurno);
+      if (!esExtra && (data.clases_restantes ?? 0) <= 0) {
+        throw new Error("No tenés clases restantes disponibles en tu abono.");
+      }
+      if (feriadoDoc.exists() || data.feriados_disfrutados?.includes(fechaIsoString)) {
+        throw new Error("No podés avisar inasistencia en un día feriado.");
+      }
+      if ((data.clases_canceladas || []).includes(idTurno)) {
+        throw new Error("Esta clase ya fue cancelada previamente.");
+      }
 
       // Validar vigencia de pago para la fecha de la clase (BUG-008)
       if (!data.vencimiento_pago || fechaIsoString > data.vencimiento_pago) {
@@ -379,27 +463,41 @@ export const ejecutarBarridoInasistencias = async (db, usuariosActivos) => {
     const snapFeriados = await getDocs(collection(db, 'feriados'));
     feriadosGlobales = snapFeriados.docs.map(doc => doc.id);
   } catch (e) {
-    console.error("Error al buscar feriados en el barrido", e);
+    // Fail-closed: si no podemos validar feriados, abortar el barrido para no penalizar injustamente (BUG-042)
+    console.error("Error al buscar feriados en el barrido — abortando ejecución", e);
+    return;
   }
 
   const operations = [];
   let modificaciones = 0;
 
   for (const usuario of usuariosActivos) {
-    if (usuario.rol !== 'alumno') continue;
+    if (usuario.rol !== 'alumno' || usuario.estado === 'inactivo') continue;
     // Sin vencimiento vigente no corresponde barrer clases (BUG-012)
     if (!usuario.vencimiento_pago) continue;
 
     const fechaRegistroDate = usuario.fecha_registro ? new Date(usuario.fecha_registro) : null;
     const tieneFechaRegistroValida = fechaRegistroDate && !Number.isNaN(fechaRegistroDate.getTime());
+    const ultimoPagoMs = typeof usuario.ultimo_pago_timestamp === 'number' && Number.isFinite(usuario.ultimo_pago_timestamp)
+      ? usuario.ultimo_pago_timestamp
+      : null;
+
+    let limiteInferiorMs = null;
+    if (tieneFechaRegistroValida) {
+      limiteInferiorMs = fechaRegistroDate.getTime();
+    }
+    if (ultimoPagoMs !== null) {
+      // No descontar clases del nuevo ciclo pagado por clases previas al último pago (BUG-035)
+      limiteInferiorMs = limiteInferiorMs === null ? ultimoPagoMs : Math.max(limiteInferiorMs, ultimoPagoMs);
+    }
 
     let clasesRestantes = usuario.clases_restantes ?? 0;
     let historial = (usuario.historial_asistencias || []).map(h => ({ ...h }));
     let userModified = false;
     let nuevasInasistencias = [];
 
-    // Chequear los últimos 7 días (i=0 es hoy, i=7 hace una semana)
-    for (let i = 0; i <= 7; i++) {
+    // Chequear los últimos 7 días en orden cronológico (más antiguo primero: i=7 -> i=0) (BUG-042)
+    for (let i = 7; i >= 0; i--) {
       const iterDate = new Date(argDate);
       iterDate.setDate(iterDate.getDate() - i);
       
@@ -413,13 +511,13 @@ export const ejecutarBarridoInasistencias = async (db, usuariosActivos) => {
       const fijosDelDia = usuario.turnos_fijos?.filter(t => t.dia === iterStringLargo).map(t => ({ hora: t.hora, esExtra: false })) || [];
       const extrasDelDia = usuario.clases_extra?.filter(e => e.startsWith(fechaIsoString + '_')).map(e => ({ hora: e.split('_')[1], esExtra: true })) || [];
       
-      const clasesDelDia = [...fijosDelDia, ...extrasDelDia];
+      const clasesDelDia = [...fijosDelDia, ...extrasDelDia].sort((a, b) => a.hora.localeCompare(b.hora));
       
       for (const clase of clasesDelDia) {
-        // Omitir clases anteriores a la fecha/hora de registro del alumno (BUG-011)
-        if (tieneFechaRegistroValida) {
+        // Omitir clases anteriores a la fecha/hora de registro o al último pago que reinició el ciclo (BUG-011 / BUG-035)
+        if (limiteInferiorMs !== null) {
           const classStartDate = new Date(`${fechaIsoString}T${clase.hora}:00-03:00`);
-          if (!Number.isNaN(classStartDate.getTime()) && classStartDate < fechaRegistroDate) {
+          if (!Number.isNaN(classStartDate.getTime()) && classStartDate.getTime() < limiteInferiorMs) {
             continue;
           }
         }
@@ -442,12 +540,12 @@ export const ejecutarBarridoInasistencias = async (db, usuariosActivos) => {
         if (claseYaPaso) {
           const idTurnoUnico = `${fechaIsoString}_${clase.hora}`;
           
-          // Respetar feriados globales tanto para turnos fijos como extra (BUG-014)
+          // Respetar feriados globales y cancelaciones tanto para turnos fijos como extra (BUG-014 / BUG-037)
           if (feriadosGlobales.includes(fechaIsoString)) continue;
+          if (usuario.clases_canceladas?.includes(idTurnoUnico)) continue;
 
-          // Si es fijo, verificamos si fue cancelado o ya figura en feriados_disfrutados
+          // Si es fijo, verificamos si ya figura en feriados_disfrutados
           if (!clase.esExtra) {
-            if (usuario.clases_canceladas?.includes(idTurnoUnico)) continue;
             if (usuario.feriados_disfrutados?.includes(fechaIsoString)) continue;
           }
           
@@ -599,12 +697,17 @@ export const registrarPagoAlumno = async (db, uid, monto, nombreAdmin = "Admin")
 
       const clasesCanceladasFuturas = (data.clases_canceladas || []).filter(c => c >= hoyStr);
       const clasesExtraFuturas = (data.clases_extra || []).filter(c => c >= hoyStr);
+      // Marcar feriados de ciclos anteriores como sin reembolso al reiniciar cupo por renovación (BUG-040)
+      const feriadosSinDescuentoActualizados = Array.from(
+        new Set([...(data.feriados_sin_descuento || []), ...(data.feriados_disfrutados || [])])
+      );
 
       transaction.update(userRef, {
         vencimiento_pago: mesAbonadoStr,
         clases_restantes: clasesNuevas,
         clases_canceladas: clasesCanceladasFuturas,
         clases_extra: clasesExtraFuturas,
+        feriados_sin_descuento: feriadosSinDescuentoActualizados,
         ultimo_pago_timestamp: ahoraMs
       });
 
@@ -736,13 +839,15 @@ export const declararFeriado = async (db, fecha) => {
       const vencidoParaFeriado = !data.vencimiento_pago || fecha > data.vencimiento_pago;
       if (vencidoParaFeriado) return;
 
-      // Turnos fijos de ese día que no estén ya cancelados ni registrados en historial (BUG-022)
+      // Turnos fijos de ese día que no estén ya cancelados ni ya descontados en historial (BUG-022 / BUG-036)
       const turnosFijosActivosEseDia = turnosFijos.filter(t => {
         if (t.dia !== diaSemana) return false;
         const idTurno = `${fecha}_${t.hora}`;
         const yaCancelado = clasesCanceladas.includes(idTurno);
-        const yaRegistrado = historial.some(h => h.fecha === fecha && h.hora === t.hora);
-        return !yaCancelado && !yaRegistrado;
+        const yaDescontado = historial.some(
+          h => h.fecha === fecha && h.hora === t.hora && (h.estado === 'presente' || h.estado === 'ausente' || h.descontada === true)
+        );
+        return !yaCancelado && !yaDescontado;
       });
 
       const tieneTurnoFijo = turnosFijosActivosEseDia.length > 0;
@@ -761,6 +866,17 @@ export const declararFeriado = async (db, fecha) => {
           feriados_disfrutados: [...feriadosDisfrutados, fecha],
           clases_restantes: Math.max(0, clasesRestantes - 1) // Pierde la clase
         };
+
+        // Limpiar avisos ausente_avisado pendientes (descontada: false) de ese día feriado (BUG-036)
+        const horasActivas = new Set(turnosFijosActivosEseDia.map(t => t.hora));
+        const tieneAvisoPendiente = historial.some(
+          h => h.fecha === fecha && horasActivas.has(h.hora) && h.estado === 'ausente_avisado' && !h.descontada
+        );
+        if (tieneAvisoPendiente) {
+          updateData.historial_asistencias = historial.filter(
+            h => !(h.fecha === fecha && horasActivas.has(h.hora) && h.estado === 'ausente_avisado' && !h.descontada)
+          );
+        }
 
         // Registrar si no hubo descuento real para no inflar +1 al revertir (BUG-021)
         if (clasesRestantes <= 0) {
@@ -851,10 +967,16 @@ export const borrarFeriado = async (db, fecha) => {
         const fueSinDescuento = feriadosSinDescuento.includes(fecha);
         const clasesRestantes = data.clases_restantes || 0;
 
-        // Solo restaurar +1 si efectivamente se descontó al declarar el feriado (BUG-021)
+        // Solo restaurar +1 si efectivamente se descontó en el ciclo vigente y sin exceder el plan (BUG-021 / BUG-040)
+        const clasesRestauradas = fueSinDescuento
+          ? clasesRestantes
+          : (typeof data.plan === 'number' && data.plan > 0
+              ? Math.min(data.plan, clasesRestantes + 1)
+              : clasesRestantes + 1);
+
         const updateData = {
           feriados_disfrutados: feriadosDisfrutados.filter(f => f !== fecha),
-          clases_restantes: fueSinDescuento ? clasesRestantes : clasesRestantes + 1
+          clases_restantes: clasesRestauradas
         };
 
         if (fueSinDescuento) {
