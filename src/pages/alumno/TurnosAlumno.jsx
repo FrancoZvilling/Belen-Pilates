@@ -2,7 +2,8 @@ import { useState, useEffect } from 'react';
 import TurnoCard from '../../components/specific/TurnoCard';
 import Modal from '../../components/common/Modal';
 import { useAuthStore } from '../../store/authStore';
-import { Calendar, History, CheckCircle, Info, RefreshCw, AlertCircle, ChevronDown, ChevronUp, Folder } from 'lucide-react';
+import { useStudioStore } from '../../store/studioStore';
+import { Calendar, History, CheckCircle, Info, RefreshCw, AlertCircle, ChevronDown, ChevronUp, Folder, PauseCircle } from 'lucide-react';
 import { db } from '../../config/firebase';
 import { collection, getDocs, doc, updateDoc } from 'firebase/firestore';
 import { generarAgendaUsuario } from '../../utils/calendarUtils';
@@ -10,6 +11,8 @@ import { intercambiarTurno, cancelarClaseAnticipada, registrarInasistenciaAlumno
 
 export default function TurnosAlumno() {
   const { userData, user } = useAuthStore(state => state);
+  const estudio = useStudioStore(state => state.estudio);
+  const enPausa = estudio?.enPausa === true;
   
   const [feriadosGlobales, setFeriadosGlobales] = useState([]);
 
@@ -127,7 +130,18 @@ export default function TurnosAlumno() {
 
             {/* Lista de Turnos */}
             <div>
-              {misTurnos.length === 0 ? (
+              {enPausa ? (
+                <div className="text-center py-10 px-6 bg-sky-50 rounded-2xl shadow-sm border-2 border-dashed border-sky-200">
+                  <PauseCircle className="mx-auto text-sky-500 mb-3" size={40} />
+                  <p className="text-sky-900 font-bold text-lg mb-1">Estudio en Pausa</p>
+                  <p className="text-sky-800 text-sm">
+                    {estudio.mensaje || 'Las clases se encuentran suspendidas temporalmente por vacaciones.'}
+                  </p>
+                  <p className="text-sky-700 text-xs font-semibold mt-2">
+                    Tus turnos fijos y clases restantes volverán a estar disponibles cuando retomemos las actividades.
+                  </p>
+                </div>
+              ) : misTurnos.length === 0 ? (
                 <div className="text-center py-10 bg-white rounded-2xl shadow-sm border border-gray-100">
                   <CheckCircle className="mx-auto text-gray-300 mb-2" size={40} />
                   <p className="text-gray-500 font-medium">No tenés turnos programados.</p>

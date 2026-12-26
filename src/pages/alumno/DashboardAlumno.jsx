@@ -3,9 +3,10 @@ import { useMockStore } from '../../store/mockStore';
 import SmartAttendanceButton from '../../components/specific/SmartAttendanceButton';
 import ReportAbsenceButton from '../../components/specific/ReportAbsenceButton';
 import Modal from '../../components/common/Modal';
-import { Bell, Calendar, CreditCard, ChevronRight, LogOut, CheckCircle, AlertCircle, AlertTriangle, XCircle } from 'lucide-react';
+import { Bell, Calendar, CreditCard, ChevronRight, LogOut, CheckCircle, AlertCircle, AlertTriangle, XCircle, PauseCircle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
+import { useStudioStore } from '../../store/studioStore';
 import { generarAgendaUsuario, calcularEstadoPago } from '../../utils/calendarUtils';
 import { db } from '../../config/firebase';
 import { collection, query, where, orderBy, onSnapshot, getDocs } from 'firebase/firestore';
@@ -15,6 +16,8 @@ export default function DashboardAlumno() {
   const navigate = useNavigate();
   const logout = useAuthStore(state => state.logout);
   const { userData, user } = useAuthStore(state => state);
+  const estudio = useStudioStore(state => state.estudio);
+  const enPausa = estudio?.enPausa === true;
   const { mesActual } = useMockStore();
 
   const userNombre = userData?.nombre?.split(' ')[0] || 'Usuario';
@@ -64,11 +67,19 @@ export default function DashboardAlumno() {
     }
   };
 
-  // Calcula el estado de pago del alumno (calendario Argentina UTC-3 exacto)
+  // Calcula el estado de pago del alumno (congelado en fechaInicio si el estudio está en pausa)
   const estadoDePago = useMemo(() => {
-    const { estado, diasRestantes } = calcularEstadoPago(userData?.vencimiento_pago);
-    return { estado, diasRestantes, vencimiento: userData?.vencimiento_pago || 'No registrado' };
-  }, [userData]);
+    const fechaRef = enPausa && estudio?.fechaInicio ? estudio.fechaInicio : null;
+    const { estado, diasRestantes } = calcularEstadoPago(userData?.vencimiento_pago, fechaRef);
+    const estadoVisual = enPausa && estado !== 'vencido' ? 'pausado' : estado;
+    return { estado: estadoVisual, estadoReal: estado, diasRestantes, vencimiento: userData?.vencimiento_pago || 'No registrado' };
+  }, [userData, enPausa, estudio?.fechaInicio]);
+
+  const regresoFormateado = useMemo(() => {
+    if (!estudio?.fechaRegresoEstimada || !/^\d{4}-\d{2}-\d{2}$/.test(estudio.fechaRegresoEstimada)) return null;
+    const [ry, rm, rd] = estudio.fechaRegresoEstimada.split('-');
+    return `${rd}/${rm}/${ry}`;
+  }, [estudio?.fechaRegresoEstimada]);
 
   // Calcula el porcentaje para la barra circular o lineal
   const porcentaje = ((clasesMaximas - clasesRestantes) / clasesMaximas) * 100;
@@ -100,6 +111,27 @@ export default function DashboardAlumno() {
           </button>
         </div>
       </header>
+
+      {/* Banner de Estudio en Pausa / Vacaciones */}
+      {enPausa && (
+        <div className="px-5 mt-4">
+          <div className="bg-sky-50 border border-sky-200 p-4 rounded-2xl flex items-start shadow-sm">
+            <PauseCircle className="text-sky-600 mr-3 flex-shrink-0 mt-0.5" size={24} />
+            <div>
+              <h3 className="font-bold text-sky-900">Estudio en Pausa</h3>
+              <p className="text-sm text-sky-800 mt-1">
+                {estudio.mensaje || 'El estudio se encuentra cerrado temporalmente por vacaciones.'}
+                {regresoFormateado ? ` Regreso estimado: ${regresoFormateado}.` : ''}
+              </p>
+              {estadoDePago.estado === 'pausado' && (
+                <p className="text-xs text-sky-700 font-semibold mt-1.5">
+                  Tus clases restantes y tu vencimiento están congelados hasta que retomemos las clases.
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Cartel de Alerta Vencido */}
       {estadoDePago.estado === 'vencido' && (
@@ -187,7 +219,15 @@ export default function DashboardAlumno() {
           </div>
           
           <div className="space-y-3">
-            {misTurnos.length > 0 ? (
+            {enPausa ? (
+              <div className="bg-sky-50 border-2 border-dashed border-sky-200 rounded-2xl p-6 text-center mt-2">
+                <PauseCircle className="mx-auto text-sky-400 mb-3" size={32} />
+                <p className="font-bold text-sky-800">Clases pausadas temporalmente</p>
+                <p className="text-sm text-sky-700 mt-1">
+                  Tus turnos fijos y clases restantes se conservan intactos hasta que retomemos las actividades.
+                </p>
+              </div>
+            ) : misTurnos.length > 0 ? (
               misTurnos.slice(0, 3).map((turno) => (
                 <div 
                   key={turno.id} 
@@ -246,6 +286,7 @@ export default function DashboardAlumno() {
           className="cursor-pointer active:scale-[0.98] transition-transform"
         >
           <div className={`bg-opacity-10 rounded-2xl p-5 border flex items-center justify-between ${
+            estadoDePago.estado === 'pausado' ? 'bg-sky-500 border-sky-200 text-sky-700' :
             estadoDePago.estado === 'pagado' ? 'bg-green-500 border-green-200 text-green-700' :
             estadoDePago.estado === 'pendiente' ? 'bg-yellow-500 border-yellow-300 text-yellow-700' :
             'bg-red-500 border-red-200 text-red-700'
@@ -256,13 +297,15 @@ export default function DashboardAlumno() {
               </div>
               <div>
                 <p className="text-xs font-bold uppercase tracking-wider mb-1" style={{ color: 'inherit' }}>
-                  {estadoDePago.estado === 'pagado' ? 'Mes al día' : 'Mensualidad'}
+                  {estadoDePago.estado === 'pausado' ? 'Abono congelado' : estadoDePago.estado === 'pagado' ? 'Mes al día' : 'Mensualidad'}
                 </p>
                 <h4 className="font-black text-gray-800 text-lg uppercase tracking-tight">
-                  {estadoDePago.estado}
+                  {estadoDePago.estado === 'pausado' ? 'En Pausa' : estadoDePago.estado}
                 </h4>
                 <p className="text-sm text-gray-600 font-medium font-sans">
-                  {estadoDePago.estado === 'vencido' ? 'Venció el' : 'Vence el'}: {estadoDePago.vencimiento}
+                  {estadoDePago.estado === 'pausado'
+                    ? 'Se extenderá automáticamente al retomar'
+                    : `${estadoDePago.estado === 'vencido' ? 'Venció el' : 'Vence el'}: ${estadoDePago.vencimiento}`}
                 </p>
               </div>
             </div>

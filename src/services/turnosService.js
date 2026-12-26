@@ -1,5 +1,6 @@
 import { doc, runTransaction, writeBatch, collection, getDoc, setDoc, query, where, getDocs } from 'firebase/firestore';
 import { crearNotificacion } from './notificacionesService';
+import { getHoyArgentinaIso, sumarDiasIso, calcularDiasPausadosInclusivo } from '../utils/calendarUtils';
 
 const isValidIsoDate = (fecha) => {
   if (typeof fecha !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return false;
@@ -12,6 +13,27 @@ const isValidHora = (hora) => {
   if (typeof hora !== 'string' || !/^\d{2}:\d{2}$/.test(hora)) return false;
   const [h, m] = hora.split(':').map(Number);
   return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+};
+
+/**
+ * Verifica si una clase cayó dentro de un período en que el estudio estuvo pausado.
+ */
+const claseCaeEnPausaHistorial = (fechaIso, classStartMs, pausasHistorial = []) => {
+  if (!Array.isArray(pausasHistorial) || pausasHistorial.length === 0) return false;
+  for (const p of pausasHistorial) {
+    if (!p || !isValidIsoDate(p.inicio)) continue;
+    if (p.fin && isValidIsoDate(p.fin) && fechaIso >= p.inicio && fechaIso <= p.fin) {
+      return true;
+    }
+    if (p.fechaReanudacion === fechaIso && typeof p.reanudadoEn === 'number' && !Number.isNaN(classStartMs)) {
+      if (p.inicio === fechaIso && typeof p.pausadoEn === 'number') {
+        if (classStartMs >= p.pausadoEn && classStartMs < p.reanudadoEn) return true;
+      } else if (classStartMs < p.reanudadoEn) {
+        return true;
+      }
+    }
+  }
+  return false;
 };
 
 /**
@@ -225,11 +247,16 @@ export const registrarAsistenciaAlumno = async (db, uid, fechaIsoString, horaTur
 
   const userRef = doc(db, 'usuarios', uid);
   const feriadoRef = doc(db, 'feriados', fechaIsoString);
+  const estudioRef = doc(db, 'configuracion', 'estudio');
   
   try {
     await runTransaction(db, async (transaction) => {
       const userDoc = await transaction.get(userRef);
       const feriadoDoc = await transaction.get(feriadoRef);
+      const estudioDoc = await transaction.get(estudioRef);
+      if (estudioDoc.exists() && estudioDoc.data()?.enPausa === true) {
+        throw new Error("El estudio se encuentra en pausa temporalmente.");
+      }
       if (!userDoc.exists()) throw new Error("Usuario no encontrado");
 
       const data = userDoc.data();
@@ -334,11 +361,16 @@ export const registrarInasistenciaAlumno = async (db, uid, fechaIsoString, horaT
 
   const userRef = doc(db, 'usuarios', uid);
   const feriadoRef = doc(db, 'feriados', fechaIsoString);
+  const estudioRef = doc(db, 'configuracion', 'estudio');
   
   try {
     await runTransaction(db, async (transaction) => {
       const userDoc = await transaction.get(userRef);
       const feriadoDoc = await transaction.get(feriadoRef);
+      const estudioDoc = await transaction.get(estudioRef);
+      if (estudioDoc.exists() && estudioDoc.data()?.enPausa === true) {
+        throw new Error("El estudio se encuentra en pausa temporalmente.");
+      }
       if (!userDoc.exists()) throw new Error("Usuario no encontrado");
 
       const data = userDoc.data();
@@ -458,6 +490,22 @@ export const ejecutarBarridoInasistencias = async (db, usuariosActivos) => {
   const currentHourDecimal = argDate.getHours() + (argDate.getMinutes() / 60);
   const diasMapLargo = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
 
+  let pausasHistorial = [];
+  try {
+    const estudioSnap = await getDoc(doc(db, 'configuracion', 'estudio'));
+    if (estudioSnap.exists()) {
+      const estudioData = estudioSnap.data();
+      if (estudioData?.enPausa === true) {
+        console.log("[Lazy Sweep] Estudio en pausa — barrido omitido.");
+        return;
+      }
+      pausasHistorial = estudioData?.pausasHistorial || [];
+    }
+  } catch (e) {
+    console.error("Error al leer estado de pausa en el barrido — abortando ejecución", e);
+    return;
+  }
+
   let feriadosGlobales = [];
   try {
     const snapFeriados = await getDocs(collection(db, 'feriados'));
@@ -514,10 +562,17 @@ export const ejecutarBarridoInasistencias = async (db, usuariosActivos) => {
       const clasesDelDia = [...fijosDelDia, ...extrasDelDia].sort((a, b) => a.hora.localeCompare(b.hora));
       
       for (const clase of clasesDelDia) {
+        const classStartDate = new Date(`${fechaIsoString}T${clase.hora}:00-03:00`);
+        const classStartMs = classStartDate.getTime();
+
+        // Omitir clases que cayeron durante una pausa/vacaciones del estudio
+        if (claseCaeEnPausaHistorial(fechaIsoString, classStartMs, pausasHistorial)) {
+          continue;
+        }
+
         // Omitir clases anteriores a la fecha/hora de registro o al último pago que reinició el ciclo (BUG-011 / BUG-035)
         if (limiteInferiorMs !== null) {
-          const classStartDate = new Date(`${fechaIsoString}T${clase.hora}:00-03:00`);
-          if (!Number.isNaN(classStartDate.getTime()) && classStartDate.getTime() < limiteInferiorMs) {
+          if (!Number.isNaN(classStartMs) && classStartMs < limiteInferiorMs) {
             continue;
           }
         }
@@ -1017,6 +1072,197 @@ export const borrarFeriado = async (db, fecha) => {
     return { success: true };
   } catch (error) {
     console.error('Error al borrar feriado:', error);
+    return { success: false, error: error.message };
+  }
+};
+
+// ============================================================================
+// MODULO DE PAUSA / VACACIONES DEL ESTUDIO
+// ============================================================================
+
+/**
+ * Activa el Modo Pausa / Vacaciones del estudio en `configuracion/estudio`.
+ * Frena crons automáticos (WhatsApp, recordatorios Push y barrido de inasistencias)
+ * y congela el estado visual de vencimientos en la fecha de inicio de la pausa.
+ */
+export const pausarEstudio = async (db, { fechaRegresoEstimada = '', mensaje = '', pausadoPor = 'SuperAdmin' } = {}) => {
+  try {
+    const hoyArg = getHoyArgentinaIso();
+    const regresoLimpio = typeof fechaRegresoEstimada === 'string' ? fechaRegresoEstimada.trim() : '';
+
+    if (regresoLimpio && (!isValidIsoDate(regresoLimpio) || regresoLimpio < hoyArg)) {
+      return { success: false, error: 'La fecha estimada de regreso debe ser igual o posterior a hoy.' };
+    }
+
+    const estudioRef = doc(db, 'configuracion', 'estudio');
+    const estudioSnap = await getDoc(estudioRef);
+    const prevData = estudioSnap.exists() ? estudioSnap.data() : {};
+
+    if (prevData.enPausa === true) {
+      return { success: false, error: 'El estudio ya se encuentra en pausa.' };
+    }
+
+    const nuevoEstado = {
+      enPausa: true,
+      fechaInicio: hoyArg,
+      fechaRegresoEstimada: regresoLimpio || null,
+      mensaje: (typeof mensaje === 'string' && mensaje.trim())
+        ? mensaje.trim()
+        : 'El estudio se encuentra cerrado temporalmente por vacaciones.',
+      pausadoEn: Date.now(),
+      pausadoPor,
+      pausasHistorial: Array.isArray(prevData.pausasHistorial) ? prevData.pausasHistorial : []
+    };
+
+    await setDoc(estudioRef, nuevoEstado, { merge: true });
+    return { success: true, fechaInicio: hoyArg };
+  } catch (error) {
+    console.error('Error al pausar el estudio:', error);
+    return { success: false, error: error.message };
+  }
+};
+
+/**
+ * Reanuda las actividades del estudio.
+ * - Opcionalmente extiende `vencimiento_pago` (+diasAExtender) a todos los alumnos activos
+ *   que estaban vigentes al iniciar la pausa (`vencimiento_pago >= fechaInicio`).
+ * - Registra la pausa en `pausasHistorial` para que el barrido de últimos 7 días no descuente clases cerradas.
+ * - Envía notificación Push + in-app a los alumnos activos avisando que se retomaron las clases.
+ */
+export const reanudarEstudio = async (db, { extenderVencimientos = true, diasAExtender = null, notificarAlumnos = true } = {}) => {
+  try {
+    const estudioRef = doc(db, 'configuracion', 'estudio');
+    const estudioSnap = await getDoc(estudioRef);
+
+    if (!estudioSnap.exists() || estudioSnap.data()?.enPausa !== true) {
+      return { success: false, error: 'El estudio no se encuentra en pausa.' };
+    }
+
+    const estudioData = estudioSnap.data();
+    const fechaInicio = estudioData.fechaInicio;
+    const pausadoEn = typeof estudioData.pausadoEn === 'number' ? estudioData.pausadoEn : null;
+    const ahoraMs = Date.now();
+    const hoyArg = getHoyArgentinaIso(ahoraMs);
+    const ayerArg = sumarDiasIso(hoyArg, -1);
+
+    const diasCalculados = calcularDiasPausadosInclusivo(fechaInicio, hoyArg);
+    const diasFinal = (typeof diasAExtender === 'number' && Number.isFinite(diasAExtender) && diasAExtender >= 0)
+      ? Math.floor(diasAExtender)
+      : diasCalculados;
+
+    const diasEfectivos = extenderVencimientos ? diasFinal : 0;
+
+    // Registrar período pausado en historial (conservando últimos 20) para proteger el barrido de 7 días
+    const prevHistorial = Array.isArray(estudioData.pausasHistorial) ? estudioData.pausasHistorial : [];
+    const nuevaPausaRegistro = {
+      inicio: fechaInicio,
+      fin: hoyArg > fechaInicio ? ayerArg : null,
+      fechaReanudacion: hoyArg,
+      pausadoEn,
+      reanudadoEn: ahoraMs,
+      diasExtendidos: diasEfectivos
+    };
+    const pausasHistorialActualizado = [...prevHistorial, nuevaPausaRegistro].slice(-20);
+
+    // Consultar todos los alumnos activos
+    const q = query(
+      collection(db, 'usuarios'),
+      where('rol', '==', 'alumno'),
+      where('estado', '==', 'activo')
+    );
+    const querySnapshot = await getDocs(q);
+
+    const updateOps = [
+      {
+        type: 'set',
+        ref: estudioRef,
+        data: {
+          ...estudioData,
+          enPausa: false,
+          fechaInicio: null,
+          fechaRegresoEstimada: null,
+          pausadoEn: null,
+          ultimaReanudacion: new Date(ahoraMs).toISOString(),
+          pausasHistorial: pausasHistorialActualizado
+        }
+      }
+    ];
+
+    const alumnosNotif = [];
+    let alumnosActualizados = 0;
+
+    querySnapshot.forEach((userDoc) => {
+      const data = userDoc.data();
+      let diasParaAlumno = 0;
+      let nuevoVencimiento = null;
+
+      if (diasEfectivos > 0 && isValidIsoDate(data.vencimiento_pago) && data.vencimiento_pago >= fechaInicio) {
+        // Caso borde: si el alumno abonó manualmente DURANTE la pausa, solo sumar los días transcurridos desde ese pago
+        if (typeof data.ultimo_pago_timestamp === 'number' && pausadoEn !== null && data.ultimo_pago_timestamp > pausadoEn) {
+          const fechaPagoArg = getHoyArgentinaIso(data.ultimo_pago_timestamp);
+          const diasDesdePago = calcularDiasPausadosInclusivo(fechaPagoArg, hoyArg) - 1;
+          diasParaAlumno = Math.min(diasEfectivos, Math.max(0, diasDesdePago));
+        } else {
+          diasParaAlumno = diasEfectivos;
+        }
+
+        if (diasParaAlumno > 0) {
+          nuevoVencimiento = sumarDiasIso(data.vencimiento_pago, diasParaAlumno);
+          if (nuevoVencimiento) {
+            updateOps.push({
+              type: 'update',
+              ref: userDoc.ref,
+              data: { vencimiento_pago: nuevoVencimiento }
+            });
+            alumnosActualizados++;
+          }
+        }
+      }
+
+      alumnosNotif.push({
+        uid: userDoc.id,
+        diasAgregados: diasParaAlumno,
+        nuevoVencimiento
+      });
+    });
+
+    // 1) Persistir reactivación del estudio + extensión de vencimientos primero (en lotes <= 450)
+    await commitBatchedOperations(db, updateOps);
+
+    // 2) Una vez reactivado (`enPausa: false`), enviar notificaciones de reanudación a los alumnos activos
+    if (notificarAlumnos && alumnosNotif.length > 0) {
+      const notifOps = alumnosNotif.map(({ uid, diasAgregados, nuevoVencimiento }) => {
+        let mensajeNotif = '¡Volvimos! Se retomaron las clases en Loto Pilates. ¡Te esperamos en el estudio!';
+        if (diasAgregados > 0 && nuevoVencimiento) {
+          const [ny, nm, nd] = nuevoVencimiento.split('-');
+          mensajeNotif = `¡Volvimos! Se retomaron las clases en Loto Pilates. Tu vencimiento se extendió ${diasAgregados} ${diasAgregados === 1 ? 'día' : 'días'} hasta el ${nd}/${nm}/${ny}.`;
+        }
+        const notifRef = doc(collection(db, 'notificaciones'));
+        return {
+          type: 'set',
+          ref: notifRef,
+          data: {
+            usuarioId: uid,
+            tipo: 'reanudacion_estudio',
+            titulo: '¡Retomamos las clases!',
+            mensaje: mensajeNotif,
+            leida: false,
+            fecha: new Date(ahoraMs).toISOString()
+          }
+        };
+      });
+
+      await commitBatchedOperations(db, notifOps);
+    }
+
+    return {
+      success: true,
+      diasAplicados: diasEfectivos,
+      alumnosActualizados,
+      notificados: notificarAlumnos ? alumnosNotif.length : 0
+    };
+  } catch (error) {
+    console.error('Error al reanudar el estudio:', error);
     return { success: false, error: error.message };
   }
 };

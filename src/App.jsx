@@ -1,6 +1,7 @@
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { useEffect } from 'react';
 import { useAuthStore } from './store/authStore';
+import { useStudioStore } from './store/studioStore';
 
 // Layout Components
 import BottomNavigation from './components/layout/BottomNavigation';
@@ -49,10 +50,20 @@ const MainRedirect = () => {
 
 function App() {
   const { isAuthenticated, isInitializing, initializeAuth } = useAuthStore();
+  const { initializeStudioListener, cleanup: cleanupStudio } = useStudioStore();
 
   useEffect(() => {
     initializeAuth();
   }, [initializeAuth]);
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      initializeStudioListener();
+    } else {
+      cleanupStudio();
+    }
+    return () => cleanupStudio();
+  }, [isAuthenticated, initializeStudioListener, cleanupStudio]);
 
   if (isInitializing) {
     return (

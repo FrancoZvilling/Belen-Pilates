@@ -1,8 +1,9 @@
 import { useState, useMemo, useEffect } from 'react';
 import { useAuthStore } from '../../store/authStore';
 import { useAdminStore } from '../../store/adminStore';
+import { useStudioStore } from '../../store/studioStore';
 import CamillaCard from '../../components/specific/CamillaCard';
-import { ChevronLeft, ChevronRight, CalendarDays, Info, ToggleLeft, ToggleRight } from 'lucide-react';
+import { ChevronLeft, ChevronRight, CalendarDays, Info, ToggleLeft, ToggleRight, PauseCircle } from 'lucide-react';
 import { db } from '../../config/firebase';
 import { collection, onSnapshot } from 'firebase/firestore';
 import { registrarAsistenciaAlumno } from '../../services/turnosService';
@@ -13,6 +14,8 @@ import Modal from '../../components/common/Modal';
 export default function AsistenciasDiarias() {
   const logout = useAuthStore(state => state.logout);
   const { usuarios, preRegistros } = useAdminStore();
+  const estudio = useStudioStore(state => state.estudio);
+  const enPausa = estudio?.enPausa === true;
   const [asistenciaHabilitada, setAsistenciaHabilitada] = useState(false);
   const [notaSeleccionada, setNotaSeleccionada] = useState(null);
   const [feriadosGlobales, setFeriadosGlobales] = useState([]);
@@ -42,9 +45,9 @@ export default function AsistenciasDiarias() {
   
   const currentHourDecimal = argDate.getHours() + (argDate.getMinutes() / 60);
 
-  // Extraer clases del día reales usando la agenda dinámica (incluyendo feriados globales)
+  // Extraer clases del día reales usando la agenda dinámica (incluyendo feriados globales y pausa)
   const agendasHoy = useMemo(() => {
-    if (esFeriadoHoy) return [];
+    if (enPausa || esFeriadoHoy) return [];
     // Computar las agendas de todos los usuarios pero solo hasta HOY (0 días hacia el futuro)
     const agendas = [];
     todosLosUsuarios.forEach(u => {
@@ -58,7 +61,7 @@ export default function AsistenciasDiarias() {
       }
     });
     return agendas;
-  }, [todosLosUsuarios, fechaIsoString, feriadosGlobales, esFeriadoHoy]);
+  }, [todosLosUsuarios, fechaIsoString, feriadosGlobales, esFeriadoHoy, enPausa]);
 
   const clasesDelDia = useMemo(() => {
     const horarios = new Set();
@@ -266,7 +269,13 @@ export default function AsistenciasDiarias() {
           </button>
         </div>
         
-        {esFeriadoHoy ? (
+        {enPausa ? (
+          <div className="bg-sky-50 border-2 border-dashed border-sky-200 rounded-3xl p-10 text-center shadow-sm">
+            <PauseCircle className="mx-auto text-sky-500 mb-3" size={40} />
+            <p className="font-bold text-sky-800 text-lg mb-1">Estudio en Pausa</p>
+            <p className="text-sm text-sky-700">{estudio.mensaje || 'Las clases se encuentran pausadas por vacaciones.'}</p>
+          </div>
+        ) : esFeriadoHoy ? (
           <div className="bg-red-50 border-2 border-dashed border-red-200 rounded-3xl p-10 text-center shadow-sm">
             <CalendarDays className="mx-auto text-red-400 mb-3" size={40} />
             <p className="font-bold text-red-700 text-lg mb-1">Día Feriado</p>

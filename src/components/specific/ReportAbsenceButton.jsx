@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useAuthStore } from '../../store/authStore';
+import { useStudioStore } from '../../store/studioStore';
 import { db } from '../../config/firebase';
 import { collection, getDocs } from 'firebase/firestore';
 import { registrarInasistenciaAlumno } from '../../services/turnosService';
@@ -11,6 +12,7 @@ export default function ReportAbsenceButton() {
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const { userData, user } = useAuthStore(state => state);
+  const estudio = useStudioStore(state => state.estudio);
 
   const [feriadosGlobales, setFeriadosGlobales] = useState([]);
 
@@ -25,6 +27,11 @@ export default function ReportAbsenceButton() {
     };
     fetchFeriados();
   }, []);
+
+  // Si el estudio está en pausa por vacaciones, ocultar el botón de avisar inasistencia
+  if (estudio?.enPausa) {
+    return null;
+  }
 
   // Calcular estado de pago exacto (calendario Argentina UTC-3)
   const { isVencido } = calcularEstadoPago(userData?.vencimiento_pago);

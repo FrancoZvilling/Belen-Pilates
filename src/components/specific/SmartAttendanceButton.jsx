@@ -1,17 +1,19 @@
 import { useState, useEffect } from 'react';
 import { useAuthStore } from '../../store/authStore';
+import { useStudioStore } from '../../store/studioStore';
 import { db } from '../../config/firebase';
 import { collection, getDocs } from 'firebase/firestore';
 import { registrarAsistenciaAlumno } from '../../services/turnosService';
 import { calcularEstadoPago } from '../../utils/calendarUtils';
 import Modal from '../common/Modal';
-import { CheckCircle, MapPin, Clock, Loader2, AlertCircle, Calendar } from 'lucide-react';
+import { CheckCircle, MapPin, Clock, Loader2, AlertCircle, Calendar, PauseCircle } from 'lucide-react';
 
 export default function SmartAttendanceButton() {
   const [isSuccessOpen, setIsSuccessOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feriadosGlobales, setFeriadosGlobales] = useState([]);
   const { userData, user } = useAuthStore(state => state);
+  const estudio = useStudioStore(state => state.estudio);
   
   const [timeState, setTimeState] = useState({
     isEnabled: false,
@@ -35,6 +37,17 @@ export default function SmartAttendanceButton() {
 
   useEffect(() => {
     const checkTime = () => {
+      if (estudio?.enPausa) {
+        setTimeState({
+          isEnabled: false,
+          mainText: 'ESTUDIO EN PAUSA',
+          subText: estudio.mensaje || 'Las clases están suspendidas temporalmente por vacaciones',
+          statusType: 'paused',
+          claseAsignada: null
+        });
+        return;
+      }
+
       if (!userData) {
         setTimeState({
           isEnabled: false,
@@ -218,7 +231,7 @@ export default function SmartAttendanceButton() {
     // Re-chequear cada minuto
     const interval = setInterval(checkTime, 60000);
     return () => clearInterval(interval);
-  }, [userData, feriadosGlobales]);
+  }, [userData, feriadosGlobales, estudio]);
 
   const handleDarPresente = async () => {
     if (!timeState.isEnabled || !timeState.claseAsignada || isSubmitting) return;
@@ -252,6 +265,7 @@ export default function SmartAttendanceButton() {
       >
         <div className={`absolute top-0 right-0 p-4 opacity-10 ${timeState.isEnabled ? 'text-white opacity-20' : 'text-gray-300'}`}>
           {isSubmitting ? <Loader2 size={64} className="animate-spin" /> : 
+           timeState.statusType === 'paused' ? <PauseCircle size={64} /> :
            timeState.statusType === 'confirmed' ? <CheckCircle size={64} /> :
            timeState.statusType === 'holiday' ? <Calendar size={64} /> :
            timeState.statusType === 'alert' ? <AlertCircle size={64} /> :

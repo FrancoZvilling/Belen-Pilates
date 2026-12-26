@@ -9,6 +9,30 @@ const isValidIsoDate = (fecha) => {
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 };
 
+const getEstudioConfig = async (db) => {
+  const snap = await db.collection('configuracion').doc('estudio').get();
+  if (!snap.exists) return { enPausa: false, pausasHistorial: [] };
+  return snap.data() || { enPausa: false, pausasHistorial: [] };
+};
+
+const claseCaeEnPausaHistorial = (fechaIso, classStartMs, pausasHistorial = []) => {
+  if (!Array.isArray(pausasHistorial) || pausasHistorial.length === 0) return false;
+  for (const p of pausasHistorial) {
+    if (!p || !isValidIsoDate(p.inicio)) continue;
+    if (p.fin && isValidIsoDate(p.fin) && fechaIso >= p.inicio && fechaIso <= p.fin) {
+      return true;
+    }
+    if (p.fechaReanudacion === fechaIso && typeof p.reanudadoEn === 'number' && !Number.isNaN(classStartMs)) {
+      if (p.inicio === fechaIso && typeof p.pausadoEn === 'number') {
+        if (classStartMs >= p.pausadoEn && classStartMs < p.reanudadoEn) return true;
+      } else if (classStartMs < p.reanudadoEn) {
+        return true;
+      }
+    }
+  }
+  return false;
+};
+
 /**
  * Escribe operaciones en Firestore particionadas en lotes <= 450 para evitar el límite de 500 ops por batch (BUG-048).
  */
@@ -47,6 +71,13 @@ exports.dailyPaymentReminders = onSchedule({
   const hoyStr = `${hoyUtc3.getUTCFullYear()}-${String(hoyUtc3.getUTCMonth()+1).padStart(2,'0')}-${String(hoyUtc3.getUTCDate()).padStart(2,'0')}`;
 
   try {
+    // 0. Si el estudio está en pausa/vacaciones, no enviar WhatsApps ni Push de vencimiento
+    const estudioConfig = await getEstudioConfig(db);
+    if (estudioConfig.enPausa === true) {
+      console.log('[Cron] Estudio en pausa — omitiendo dailyPaymentReminders (WhatsApp y Push).');
+      return;
+    }
+
     // 1. Obtener precios actualizados de la academia
     const configPreciosDoc = await db.collection('configuracion').doc('precios').get();
     const precios = configPreciosDoc.exists ? configPreciosDoc.data() : { plan_4_clases: 0, plan_8_clases: 0, plan_12_clases: 0 };
@@ -212,6 +243,13 @@ exports.hourlyClassReminders = onSchedule({
   const t24DayStr = diasMapLargo[tgt24.t.getUTCDay()];
 
   try {
+    // Si el estudio está en pausa/vacaciones, no enviar recordatorios de clase
+    const estudioConfig = await getEstudioConfig(db);
+    if (estudioConfig.enPausa === true) {
+      console.log('[Cron] Estudio en pausa — omitiendo hourlyClassReminders.');
+      return;
+    }
+
     const snapFeriados = await db.collection('feriados').get();
     const feriadosGlobales = snapFeriados.docs.map(doc => doc.id);
 
@@ -333,6 +371,20 @@ exports.hourlyAbsenceSweep = onSchedule({
   const currentHourDecimal = argDate.getUTCHours() + (argDate.getUTCMinutes() / 60);
   const diasMapLargo = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
 
+  // Verificar estado de pausa del estudio (fail-closed)
+  let pausasHistorial = [];
+  try {
+    const estudioConfig = await getEstudioConfig(db);
+    if (estudioConfig.enPausa === true) {
+      console.log("[Cron Sweep] Estudio en pausa — omitiendo barrido automático de inasistencias.");
+      return;
+    }
+    pausasHistorial = Array.isArray(estudioConfig.pausasHistorial) ? estudioConfig.pausasHistorial : [];
+  } catch (error) {
+    console.error("[Cron Sweep] Error al leer configuracion/estudio — abortando barrido (fail-closed):", error);
+    return;
+  }
+
   // Cargar feriados globales en modo fail-closed: si falla, abortar sin penalizar
   let feriadosGlobales = [];
   try {
@@ -408,10 +460,17 @@ exports.hourlyAbsenceSweep = onSchedule({
         const clasesDelDia = [...fijosDelDia, ...extrasDelDia].sort((a, b) => a.hora.localeCompare(b.hora));
 
         for (const clase of clasesDelDia) {
+          const classStartDate = new Date(`${fechaIsoString}T${clase.hora}:00-03:00`);
+          const classStartMs = classStartDate.getTime();
+
+          // Omitir clases que cayeron durante una pausa/vacaciones previa del estudio
+          if (claseCaeEnPausaHistorial(fechaIsoString, classStartMs, pausasHistorial)) {
+            continue;
+          }
+
           // Omitir clases anteriores a la fecha/hora de registro o al último pago
           if (limiteInferiorMs !== null) {
-            const classStartDate = new Date(`${fechaIsoString}T${clase.hora}:00-03:00`);
-            if (!Number.isNaN(classStartDate.getTime()) && classStartDate.getTime() < limiteInferiorMs) {
+            if (!Number.isNaN(classStartMs) && classStartMs < limiteInferiorMs) {
               continue;
             }
           }

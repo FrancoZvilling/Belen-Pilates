@@ -1,7 +1,8 @@
 import { useState, useEffect, useMemo } from 'react';
-import { CreditCard, CheckCircle, AlertCircle, Building, Copy, ChevronDown, ChevronLeft, AlertTriangle, XCircle } from 'lucide-react';
+import { CreditCard, CheckCircle, AlertCircle, Building, Copy, ChevronDown, ChevronLeft, AlertTriangle, XCircle, PauseCircle } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
+import { useStudioStore } from '../../store/studioStore';
 import { db } from '../../config/firebase';
 import { collection, query, where, getDocs, orderBy } from 'firebase/firestore';
 import { crearNotificacion } from '../../services/notificacionesService';
@@ -10,6 +11,8 @@ import { calcularEstadoPago } from '../../utils/calendarUtils';
 export default function PagosAlumno() {
   const navigate = useNavigate();
   const { userData, user } = useAuthStore(state => state);
+  const estudio = useStudioStore(state => state.estudio);
+  const enPausa = estudio?.enPausa === true;
   const [visibleHistory, setVisibleHistory] = useState(6);
   const [pagosHistorial, setPagosHistorial] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -63,7 +66,9 @@ export default function PagosAlumno() {
   }, [userData]);
 
   const estadoDePago = useMemo(() => {
-    const { estado, diasRestantes } = calcularEstadoPago(userData?.vencimiento_pago);
+    const fechaRef = enPausa && estudio?.fechaInicio ? estudio.fechaInicio : null;
+    const { estado, diasRestantes } = calcularEstadoPago(userData?.vencimiento_pago, fechaRef);
+    const estadoVisual = enPausa && estado !== 'vencido' ? 'pausado' : estado;
     let vencimientoFormat = 'No registrado';
 
     if (userData?.vencimiento_pago && /^\d{4}-\d{2}-\d{2}$/.test(userData.vencimiento_pago)) {
@@ -72,8 +77,8 @@ export default function PagosAlumno() {
       vencimientoFormat = `${vd} de ${meses[vm - 1]}`;
     }
 
-    return { estado, diasRestantes, vencimiento: vencimientoFormat };
-  }, [userData]);
+    return { estado: estadoVisual, diasRestantes, vencimiento: vencimientoFormat };
+  }, [userData, enPausa, estudio?.fechaInicio]);
 
   const handleCopy = (text) => {
     navigator.clipboard.writeText(text);
@@ -84,6 +89,7 @@ export default function PagosAlumno() {
     setVisibleHistory(pagosHistorial.length);
   };
 
+  const isPausado = estadoDePago.estado === 'pausado';
   const isPagado = estadoDePago.estado === 'pagado';
   const isPendiente = estadoDePago.estado === 'pendiente';
   const isVencido = estadoDePago.estado === 'vencido';
@@ -112,39 +118,46 @@ export default function PagosAlumno() {
         {/* Tarjeta Principal de Estado */}
         <section>
           <div className={`rounded-3xl p-6 shadow-sm border ${
+            isPausado ? 'bg-sky-50 border-sky-200' :
             isPagado ? 'bg-green-50 border-green-200' : 
             isPendiente ? 'bg-yellow-50 border-yellow-200' :
             'bg-red-50 border-red-200'
           }`}>
             <div className="flex items-start justify-between mb-4">
               <div className="flex items-center space-x-2">
-                {isPagado ? <CheckCircle className="text-green-600" size={24} /> : 
+                {isPausado ? <PauseCircle className="text-sky-600" size={24} /> :
+                 isPagado ? <CheckCircle className="text-green-600" size={24} /> : 
                  isPendiente ? <AlertTriangle className="text-yellow-600" size={24} /> :
                  <XCircle className="text-red-500" size={24} />
                 }
                 <h2 className={`font-black text-xl ${
+                  isPausado ? 'text-sky-900' :
                   isPagado ? 'text-green-800' : 
                   isPendiente ? 'text-yellow-800' : 
                   'text-red-800'
                 }`}>
-                  {isPagado ? '¡Mes al día!' : isPendiente ? 'Vencimiento Próximo' : 'Pago Vencido'}
+                  {isPausado ? 'Abono en Pausa' : isPagado ? '¡Mes al día!' : isPendiente ? 'Vencimiento Próximo' : 'Pago Vencido'}
                 </h2>
               </div>
               <span className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider ${
+                isPausado ? 'bg-sky-200 text-sky-900' :
                 isPagado ? 'bg-green-200 text-green-800' : 
                 isPendiente ? 'bg-yellow-200 text-yellow-800' : 
                 'bg-red-200 text-red-800'
               }`}>
-                {estadoDePago.estado}
+                {isPausado ? 'en pausa' : estadoDePago.estado}
               </span>
             </div>
 
             <p className={`text-sm mb-4 font-medium ${
+              isPausado ? 'text-sky-800' :
               isPagado ? 'text-green-700' : 
               isPendiente ? 'text-yellow-700' : 
               'text-red-700'
             }`}>
-              {isPagado 
+              {isPausado
+                ? 'Tu abono y tus clases restantes están congelados mientras el estudio permanece en pausa. Al retomar, se extenderá tu fecha de vencimiento.'
+                : isPagado 
                 ? 'Tenés la mensualidad abonada correctamente. Podés disfrutar de tus clases con tranquilidad.' 
                 : isPendiente
                 ? (estadoDePago.diasRestantes === 0
@@ -156,7 +169,7 @@ export default function PagosAlumno() {
             <div className="bg-white bg-opacity-60 rounded-2xl p-4 flex justify-between items-center">
               <div>
                 <p className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
-                  {isVencido ? 'Venció el' : 'Próximo Vencimiento'}
+                  {isPausado ? 'Vencimiento congelado' : isVencido ? 'Venció el' : 'Próximo Vencimiento'}
                 </p>
                 <p className="font-bold text-gray-800">{estadoDePago.vencimiento}</p>
               </div>

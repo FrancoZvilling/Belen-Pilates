@@ -16,6 +16,17 @@ exports.sendPushNotification = onDocumentCreated('notificaciones/{docId}', async
 
   try {
     const db = getFirestore();
+
+    // Si el estudio está en pausa/vacaciones, suprimir push automáticos hacia alumnos
+    // (manteniendo comprobantes de pagos manuales, avisos al staff y avisos de reanudación)
+    if (data.usuarioId !== 'admin' && data.tipo !== 'pago' && data.tipo !== 'reanudacion_estudio') {
+      const estudioDoc = await db.collection('configuracion').doc('estudio').get();
+      if (estudioDoc.exists && estudioDoc.data()?.enPausa === true) {
+        console.log(`[Push] Estudio en pausa — notificación '${data.tipo || 'info'}' omitida para alumno ${data.usuarioId}.`);
+        return;
+      }
+    }
+
     const tokens = [];
     
     if (data.usuarioId === 'admin') {

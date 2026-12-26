@@ -15,19 +15,62 @@ const isValidIsoDate = (fecha) => {
 };
 
 /**
+ * Devuelve la fecha de HOY en Argentina (UTC-3) en formato 'YYYY-MM-DD', inmune al TZ local.
+ */
+export const getHoyArgentinaIso = (nowMs = Date.now()) => {
+  const argNow = new Date(nowMs - (3 * 3600000));
+  return `${argNow.getUTCFullYear()}-${String(argNow.getUTCMonth() + 1).padStart(2, '0')}-${String(argNow.getUTCDate()).padStart(2, '0')}`;
+};
+
+/**
+ * Suma (o resta) días calendario a una fecha ISO 'YYYY-MM-DD' usando aritmética UTC pura.
+ */
+export const sumarDiasIso = (fechaIso, dias) => {
+  if (!isValidIsoDate(fechaIso) || typeof dias !== 'number' || !Number.isFinite(dias)) return null;
+  const [y, m, d] = fechaIso.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + Math.trunc(dias)));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+};
+
+/**
+ * Calcula los días calendario pausados de forma INCLUSIVA (el día de inicio de pausa cuenta como día 1).
+ * Ej.: inicio 24/12 y fin 24/12 -> 1 día; inicio 24/12 y fin 31/12 -> 8 días.
+ */
+export const calcularDiasPausadosInclusivo = (fechaInicioIso, fechaFinIso = null) => {
+  if (!isValidIsoDate(fechaInicioIso)) return 0;
+  const finIso = fechaFinIso && isValidIsoDate(fechaFinIso) ? fechaFinIso : getHoyArgentinaIso();
+  const [sy, sm, sd] = fechaInicioIso.split('-').map(Number);
+  const [ey, em, ed] = finIso.split('-').map(Number);
+  const startUtc = Date.UTC(sy, sm - 1, sd);
+  const endUtc = Date.UTC(ey, em - 1, ed);
+  if (endUtc < startUtc) return 0;
+  const diffDays = Math.round((endUtc - startUtc) / (1000 * 60 * 60 * 24));
+  return diffDays + 1;
+};
+
+/**
  * Calcula el estado de pago y los días restantes en calendario Argentina (UTC-3),
  * sin desfases por huso horario local ni redondeos erróneos.
+ * Si se pasa `fechaReferenciaIso` (ej. `fechaInicio` cuando el estudio está en pausa),
+ * congela el cálculo respecto de esa fecha en lugar de HOY.
  * @param {string|null|undefined} vencimientoPago - Fecha en formato 'YYYY-MM-DD'
+ * @param {string|null|undefined} fechaReferenciaIso - Fecha base opcional 'YYYY-MM-DD'
  * @returns {{ estado: 'pagado'|'pendiente'|'vencido', diasRestantes: number, isVencido: boolean }}
  */
-export const calcularEstadoPago = (vencimientoPago) => {
+export const calcularEstadoPago = (vencimientoPago, fechaReferenciaIso = null) => {
   // Validación estricta de fecha calendario real (evita rollover de 2026-02-31 o 2026-15-45) (BUG-046)
   if (!isValidIsoDate(vencimientoPago)) {
     return { estado: 'vencido', diasRestantes: -1, isVencido: true };
   }
 
-  const argNow = new Date(Date.now() - (3 * 3600000));
-  const hoyUtcMs = Date.UTC(argNow.getUTCFullYear(), argNow.getUTCMonth(), argNow.getUTCDate());
+  let hoyUtcMs;
+  if (fechaReferenciaIso && isValidIsoDate(fechaReferenciaIso)) {
+    const [ry, rm, rd] = fechaReferenciaIso.split('-').map(Number);
+    hoyUtcMs = Date.UTC(ry, rm - 1, rd);
+  } else {
+    const argNow = new Date(Date.now() - (3 * 3600000));
+    hoyUtcMs = Date.UTC(argNow.getUTCFullYear(), argNow.getUTCMonth(), argNow.getUTCDate());
+  }
 
   const [y, m, d] = vencimientoPago.split('-').map(Number);
   const vencUtcMs = Date.UTC(y, m - 1, d);
